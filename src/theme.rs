@@ -1,3 +1,7 @@
+// Several `Color` and `Gradient` fields are unused after the abtop → ghtop
+// pivot but retained so themes stay drop-in compatible.
+#![allow(dead_code)]
+
 use ratatui::style::Color;
 
 pub struct Gradient {

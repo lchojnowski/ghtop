@@ -1,4 +1,8 @@
-// i18n module
+// i18n module. Currently unused — kept available for future panel
+// rework. Suppress dead-code warnings until the i18n strings are
+// re-wired into the new panels.
+#![allow(dead_code)]
+
 use std::env;
 use std::sync::LazyLock;
 

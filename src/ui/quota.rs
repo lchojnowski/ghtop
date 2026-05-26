@@ -1,20 +1,24 @@
-use crate::app::App;
-use crate::locale::t;
-use crate::model::RateLimitInfo;
-use crate::theme::Theme;
+//! GitHub API + per-org Actions billing quota panel.
+//!
+//! Layout (single column):
+//!   API     ■■■■■■  67%  1640/5000  in 38m
+//!
+//!   ACTIONS minutes (per org)
+//!    PhishSpot          1889 min
+//!    unitedideasco         0 min
+//!    ...
+
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::{btop_block_active, fmt_tokens, grad_at, make_gradient, remaining_bar, styled_label};
+use crate::app::App;
+use crate::model::workflow::ApiQuota;
+use crate::theme::Theme;
 
-/// Data considered "stale" when its updated_at is older than this many seconds.
-const STALE_SECS: u64 = 600;
-
-/// Fixed source order so columns stay stable across runs.
-const SOURCES: &[&str] = &["claude", "codex"];
+use super::{btop_block_active, grad_at, make_gradient, remaining_bar, styled_label, truncate_str};
 
 pub(crate) fn draw_quota_panel(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     draw_quota_panel_active(f, app, area, theme, false);
@@ -38,231 +42,174 @@ pub(crate) fn draw_quota_panel_active(
         width: area.width.saturating_sub(2),
         height: area.height.saturating_sub(2),
     };
-
-    // Bottom summary: total tokens + rate
-    let total_tokens: u64 = app.sessions.iter().map(|s| s.total_tokens()).sum();
-    let rates = &app.token_rates;
-    let ticks_per_min = 30usize;
-    let tokens_per_min: f64 = rates.iter().rev().take(ticks_per_min).sum();
-
-    // Split into side-by-side columns: one per known source (CLAUDE | CODEX).
-    // Columns are always rendered so the panel layout stays stable even when a
-    // source has no data yet.
-    let num_sources = SOURCES.len() as u16;
-    let col_w = inner.width / num_sources;
-    let content_h = inner.height.saturating_sub(1); // reserve last row for totals
-
-    for (i, source) in SOURCES.iter().enumerate() {
-        let col_x = inner.x + (i as u16) * col_w;
-        let this_w = if i as u16 == num_sources - 1 {
-            inner.width - (i as u16) * col_w
-        } else {
-            col_w
-        };
-        let col_area = Rect {
-            x: col_x,
-            y: inner.y,
-            width: this_w,
-            height: content_h,
-        };
-
-        let rl = app
-            .rate_limits
-            .iter()
-            .find(|r| r.source.eq_ignore_ascii_case(source));
-        draw_source_column(f, col_area, source, rl, &cpu_grad, theme);
+    if inner.width == 0 || inner.height == 0 {
+        return;
     }
 
-    // Total tokens summary on last row (full width)
-    let bottom_area = Rect {
-        x: inner.x,
-        y: inner.y + content_h,
-        width: inner.width,
-        height: 1,
-    };
-    let total_label = t("quota.total");
-    f.render_widget(
-        Paragraph::new(vec![Line::from(vec![
-            Span::styled(
-                format!(" {} {}", total_label, fmt_tokens(total_tokens)),
-                Style::default().fg(theme.main_fg),
-            ),
-            Span::styled(
-                format!(" {}/min", fmt_tokens(tokens_per_min as u64)),
-                Style::default().fg(theme.graph_text),
-            ),
-        ])]),
-        bottom_area,
-    );
-}
-
-fn draw_source_column(
-    f: &mut Frame,
-    area: Rect,
-    source: &str,
-    rl: Option<&RateLimitInfo>,
-    cpu_grad: &[ratatui::style::Color; 101],
-    theme: &Theme,
-) {
-    let col_w_usize = area.width as usize;
-    let bar_w = col_w_usize.saturating_sub(10).clamp(2, 8);
-
-    let Some(rl) = rl else {
-        let hint = if source.eq_ignore_ascii_case("claude") {
-            t("quota.abtop_setup")
-        } else {
-            t("quota.run_codex")
-        };
-        let no_data = t("quota.no_data");
-        let lines = vec![
-            Line::from(Span::styled(
-                format!(" {}", source.to_uppercase()),
-                Style::default()
-                    .fg(theme.title)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                format!("  — {}", no_data),
-                Style::default().fg(theme.inactive_fg),
-            )),
-            Line::from(Span::styled(
-                format!(" {}", hint),
-                Style::default().fg(theme.graph_text),
-            )),
-        ];
-        f.render_widget(Paragraph::new(lines), area);
-        return;
-    };
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let is_stale = rl
-        .updated_at
-        .is_some_and(|ts| now.saturating_sub(ts) > STALE_SECS);
-
-    // Stale data → dim the source name. Drops the unlabeled "Xs ago" row
-    // we used to render here; keeping a distinct freshness color but no
-    // explicit number is enough to signal "values may be out of date"
-    // without competing with the reset countdown for the user's attention.
-    let source_color = if is_stale {
-        theme.inactive_fg
-    } else {
-        theme.title
-    };
-
+    let quota = &app.gh_state.quota;
     let mut lines: Vec<Line> = Vec::new();
+
+    lines.push(api_line(quota, &cpu_grad, inner.width as usize, theme));
+
+    lines.push(Line::from(""));
+    let period_label = if quota.orgs_period.is_empty() {
+        " ACTIONS minutes — this month".to_string()
+    } else {
+        format!(" ACTIONS minutes — {}", quota.orgs_period)
+    };
     lines.push(Line::from(Span::styled(
-        format!(" {}", rl.source.to_uppercase()),
+        period_label,
         Style::default()
-            .fg(source_color)
+            .fg(theme.title)
             .add_modifier(Modifier::BOLD),
     )));
 
-    // Reset countdown is only meaningful when the data is fresh enough
-    // that the reported `resets_at` is still in the future. Stale sources
-    // get the bar (the % is approximately correct) but no countdown row.
-    let show_reset = !is_stale;
-
-    if let Some(used_pct) = rl.five_hour_pct {
-        let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
-        let reset = if show_reset {
-            rl.five_hour_resets_at
-                .map(format_reset_time)
-                .unwrap_or_default()
+    if quota.orgs.is_empty() {
+        let msg = if app.gh_state.last_refresh_at == 0 {
+            "  loading…"
         } else {
-            String::new()
+            "  no billing-readable orgs"
         };
-        let c = grad_at(cpu_grad, used_pct);
-        let label_5h = t("quota.5h");
-        let mut s = vec![styled_label(
-            format!(" {}", label_5h).as_str(),
-            theme.graph_text,
-        )];
-        s.extend(remaining_bar(remaining, bar_w, cpu_grad, theme.meter_bg));
-        s.push(Span::styled(
-            format!(" {:>3.0}%", remaining),
-            Style::default().fg(c),
-        ));
-        lines.push(Line::from(s));
-        // Always reserve the row so both columns line up vertically;
-        // when there's nothing meaningful to show (stale source or the
-        // cached reset moment is past), render it blank.
         lines.push(Line::from(Span::styled(
-            if reset.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", reset)
-            },
-            Style::default().fg(theme.graph_text),
+            msg,
+            Style::default().fg(theme.inactive_fg),
         )));
-    }
-    if let Some(used_pct) = rl.seven_day_pct {
-        let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
-        let reset = if show_reset {
-            rl.seven_day_resets_at
-                .map(format_reset_time)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let c = grad_at(cpu_grad, used_pct);
-        let label_7d = t("quota.7d");
-        let mut s = vec![styled_label(
-            format!(" {}", label_7d).as_str(),
-            theme.graph_text,
-        )];
-        s.extend(remaining_bar(remaining, bar_w, cpu_grad, theme.meter_bg));
-        s.push(Span::styled(
-            format!(" {:>3.0}%", remaining),
-            Style::default().fg(c),
-        ));
-        lines.push(Line::from(s));
-        // Always reserve the row so both columns line up vertically;
-        // when there's nothing meaningful to show (stale source or the
-        // cached reset moment is past), render it blank.
-        lines.push(Line::from(Span::styled(
-            if reset.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", reset)
-            },
-            Style::default().fg(theme.graph_text),
-        )));
+    } else {
+        // Bar width keyed off panel width; left enough for "N / N min  100%+".
+        let panel_w = inner.width as usize;
+        let bar_w = panel_w.saturating_sub(38).clamp(4, 14);
+        // Pick name column width so org names line up regardless of bar size.
+        let name_w = panel_w.saturating_sub(bar_w + 26).clamp(10, 24);
+        for org in &quota.orgs {
+            // Cap precedence: explicit user override > auto-detected
+            // plan + budget > none. If neither is known we fall back to
+            // the bare "used min" row.
+            let cap = app
+                .org_limits
+                .get(&org.org)
+                .copied()
+                .or_else(|| org.available_minutes());
+            lines.push(org_line(org, cap, &cpu_grad, name_w, bar_w, theme));
+        }
     }
 
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Format a reset timestamp as a human countdown labeled "in X" so the
-/// row reads as a time-until-reset. Returns an empty string when the
-/// reset is already in the past — the actual next reset depends on the
-/// window length which the caller doesn't track, and showing a "now"
-/// sentinel was misleading on stale sources where the window had
-/// already rolled over multiple times. Callers skip the row when this
-/// returns empty.
+/// One org row. With a configured limit we render a bar plus the
+/// "used / limit min  pct%" suffix. Without a limit we just show
+/// "used min" since the API doesn't expose any cap to compare against.
+fn org_line(
+    org: &crate::model::workflow::OrgBilling,
+    limit: Option<u64>,
+    grad: &[ratatui::style::Color; 101],
+    name_w: usize,
+    bar_w: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let name = format!("  {:<width$}", truncate_str(&org.org, name_w), width = name_w);
+    let mut spans: Vec<Span<'static>> =
+        vec![Span::styled(name, Style::default().fg(theme.main_fg))];
+
+    if let Some(limit) = limit {
+        let used_pct = if limit == 0 {
+            0.0
+        } else {
+            (org.minutes_used as f64 / limit as f64) * 100.0
+        };
+        let bar_pct = used_pct.min(100.0);
+        // remaining_bar fills "remaining" cells with the gradient — we
+        // want the bar to fill UP as usage grows, so we pass
+        // `remaining = bar_pct` which inverts to the correct fill.
+        spans.extend(remaining_bar(bar_pct, bar_w, grad, theme.meter_bg));
+        let count_color = if used_pct > 100.0 {
+            // Over the configured cap — call it out hard.
+            theme.status_fg
+        } else if used_pct >= 80.0 {
+            grad_at(grad, used_pct)
+        } else {
+            theme.main_fg
+        };
+        spans.push(Span::styled(
+            format!(
+                "  {:>5} / {:<5} min  {:>3.0}%",
+                org.minutes_used, limit, used_pct
+            ),
+            Style::default().fg(count_color),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " ".repeat(bar_w + 2),
+            Style::default().fg(theme.inactive_fg),
+        ));
+        let color = if org.minutes_used == 0 {
+            theme.inactive_fg
+        } else {
+            theme.main_fg
+        };
+        spans.push(Span::styled(
+            format!("{:>6} min", org.minutes_used),
+            Style::default().fg(color),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn api_line(
+    quota: &ApiQuota,
+    grad: &[ratatui::style::Color; 101],
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    if quota.core_limit == 0 {
+        return Line::from(Span::styled(
+            " API   loading…",
+            Style::default().fg(theme.inactive_fg),
+        ));
+    }
+    let bar_w = width.saturating_sub(28).clamp(4, 16);
+    let used_pct = quota.core_used_percent();
+    let remaining_pct = (100.0 - used_pct).clamp(0.0, 100.0);
+    let color = grad_at(grad, used_pct);
+    let reset = format_reset_time(quota.core_resets_at);
+
+    let mut spans: Vec<Span<'static>> = vec![styled_label(" API   ", theme.graph_text)];
+    spans.extend(remaining_bar(remaining_pct, bar_w, grad, theme.meter_bg));
+    spans.push(Span::styled(
+        format!(" {:>3.0}%  ", remaining_pct),
+        Style::default().fg(color),
+    ));
+    spans.push(Span::styled(
+        format!("{}/{}", quota.core_used, quota.core_limit),
+        Style::default().fg(theme.main_fg),
+    ));
+    if !reset.is_empty() {
+        spans.push(Span::styled(
+            format!("  {}", reset),
+            Style::default().fg(theme.graph_text),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Format an absolute reset timestamp as a human-readable countdown
+/// ("in 12m"). Returns an empty string when the reset is in the past.
 pub(crate) fn format_reset_time(reset_ts: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     if reset_ts <= now {
         return String::new();
     }
     let diff = reset_ts - now;
-    let prefix = t("quota.in");
     if diff < 60 {
-        format!("{} {}{}", prefix, diff, t("time.s"))
+        format!("in {}s", diff)
     } else if diff < 3600 {
-        format!("{} {}{}", prefix, diff / 60, t("time.m"))
+        format!("in {}m", diff / 60)
     } else if diff < 86400 {
-        let h = diff / 3600;
-        let m = (diff % 3600) / 60;
-        format!("{} {}{} {}{}", prefix, h, t("time.h"), m, t("time.m"))
+        format!("in {}h {}m", diff / 3600, (diff % 3600) / 60)
     } else {
-        let d = diff / 86400;
-        let h = (diff % 86400) / 3600;
-        format!("{} {}{} {}{}", prefix, d, t("time.d"), h, t("time.h"))
+        format!("in {}d {}h", diff / 86400, (diff % 86400) / 3600)
     }
 }

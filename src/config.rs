@@ -1,54 +1,46 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy)]
 pub struct PanelVisibility {
-    pub context: bool,
     pub quota: bool,
-    pub tokens: bool,
-    pub projects: bool,
-    pub ports: bool,
-    pub sessions: bool,
-    pub mcp: bool,
+    pub runs: bool,
 }
 
 impl Default for PanelVisibility {
     fn default() -> Self {
         Self {
-            context: true,
             quota: true,
-            tokens: true,
-            projects: true,
-            ports: true,
-            sessions: true,
-            mcp: true,
+            runs: true,
         }
     }
 }
 
 pub struct AppConfig {
     pub theme: String,
-    /// Agent CLI names to exclude from the TUI (e.g. ["codex"] to hide Codex).
-    /// Matched case-insensitively against each collector's agent_cli identifier.
-    pub hidden_agents: Vec<String>,
     pub panels: PanelVisibility,
     /// UI language override. Empty string means auto-detect from `LANG`.
     /// Recognized values: "en", "zh" (anything starting with "zh" maps to Simplified Chinese).
     pub language: String,
+    /// Per-org Actions-minute caps the user knows about (the billing
+    /// API doesn't expose them). Parsed from
+    /// `org_limits = "PhishSpot:3000,NovaBPM:50000"`.
+    pub org_limits: HashMap<String, u64>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: "btop".to_string(),
-            hidden_agents: Vec::new(),
             panels: PanelVisibility::default(),
             language: String::new(),
+            org_limits: HashMap::new(),
         }
     }
 }
 
 fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("abtop").join("config.toml"))
+    dirs::config_dir().map(|d| d.join("ghtop").join("config.toml"))
 }
 
 pub fn load_config() -> AppConfig {
@@ -70,28 +62,19 @@ pub fn load_config() -> AppConfig {
         }
         if let Some((key, val)) = line.split_once('=') {
             let key = key.trim();
-            // Strip quotes (double or single) and inline comments
             let val = val.trim();
             let val = if let Some(comment_pos) = val.find('#') {
                 val[..comment_pos].trim()
             } else {
                 val
             };
-            if key == "hidden_agents" {
-                config.hidden_agents = parse_string_array(val);
-                continue;
-            }
             let val = val.trim_matches('"').trim_matches('\'');
             match key {
                 "theme" => config.theme = val.to_string(),
                 "language" => config.language = val.to_string(),
-                "show_context" => config.panels.context = parse_bool(val).unwrap_or(true),
                 "show_quota" => config.panels.quota = parse_bool(val).unwrap_or(true),
-                "show_tokens" => config.panels.tokens = parse_bool(val).unwrap_or(true),
-                "show_projects" => config.panels.projects = parse_bool(val).unwrap_or(true),
-                "show_ports" => config.panels.ports = parse_bool(val).unwrap_or(true),
-                "show_sessions" => config.panels.sessions = parse_bool(val).unwrap_or(true),
-                "show_mcp" => config.panels.mcp = parse_bool(val).unwrap_or(true),
+                "show_runs" => config.panels.runs = parse_bool(val).unwrap_or(true),
+                "org_limits" => config.org_limits = parse_org_limits(val),
                 _ => {}
             }
         }
@@ -107,17 +90,20 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-/// Parse a simple one-line TOML string array like `["a", "b"]`.
-/// Returns an empty Vec for malformed input to keep config loading infallible.
-fn parse_string_array(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
-    inner
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-        .filter(|s| !s.is_empty())
+/// Parse `"PhishSpot:3000,NovaBPM:50000"` into a `HashMap`. Malformed
+/// entries are skipped silently; the config is best-effort.
+fn parse_org_limits(raw: &str) -> HashMap<String, u64> {
+    raw.split(',')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once(':')?;
+            let k = k.trim();
+            let v = v.trim().parse::<u64>().ok()?;
+            if k.is_empty() {
+                None
+            } else {
+                Some((k.to_string(), v))
+            }
+        })
         .collect()
 }
 
@@ -127,13 +113,8 @@ pub fn save_theme(name: &str) -> Result<(), String> {
 
 pub fn save_panel_visibility(panels: &PanelVisibility) -> Result<(), String> {
     write_with_updates(&[
-        ("show_context", panels.context.to_string()),
         ("show_quota", panels.quota.to_string()),
-        ("show_tokens", panels.tokens.to_string()),
-        ("show_projects", panels.projects.to_string()),
-        ("show_ports", panels.ports.to_string()),
-        ("show_sessions", panels.sessions.to_string()),
-        ("show_mcp", panels.mcp.to_string()),
+        ("show_runs", panels.runs.to_string()),
     ])
 }
 
@@ -186,49 +167,12 @@ fn rewrite_kv_lines(content: &str, updates: &[(&str, String)]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_string_array_basic() {
-        assert_eq!(parse_string_array(r#"["codex"]"#), vec!["codex"]);
-        assert_eq!(
-            parse_string_array(r#"["codex", "claude"]"#),
-            vec!["codex", "claude"]
-        );
-    }
-
-    #[test]
-    fn parse_string_array_quote_styles_and_whitespace() {
-        assert_eq!(
-            parse_string_array(r#"[ 'codex' , "claude" ]"#),
-            vec!["codex", "claude"]
-        );
-    }
-
-    #[test]
-    fn parse_string_array_empty_and_malformed() {
-        assert!(parse_string_array("[]").is_empty());
-        assert!(parse_string_array("not an array").is_empty());
-        assert!(parse_string_array(r#"["a",,]"#)
-            .iter()
-            .all(|s| !s.is_empty()));
-    }
-
     fn theme_update(name: &str) -> Vec<(&'static str, String)> {
         vec![("theme", format!("\"{}\"", name))]
     }
 
     #[test]
-    fn rewrite_theme_preserves_hidden_agents_line() {
-        let before = "theme = \"btop\"\nhidden_agents = [\"codex\"]\n";
-        let after = rewrite_kv_lines(before, &theme_update("dracula"));
-        assert!(after.contains("theme = \"dracula\""));
-        assert!(
-            after.contains("hidden_agents = [\"codex\"]"),
-            "hidden_agents line dropped:\n{after}"
-        );
-    }
-
-    #[test]
-    fn rewrite_theme_preserves_arbitrary_unknown_keys() {
+    fn rewrite_theme_preserves_unknown_keys() {
         let before = "# user comment\nfuture_key = 42\ntheme = \"btop\"\n";
         let after = rewrite_kv_lines(before, &theme_update("nord"));
         assert!(after.contains("# user comment"));
@@ -238,9 +182,9 @@ mod tests {
 
     #[test]
     fn rewrite_theme_appends_when_missing() {
-        let before = "hidden_agents = [\"codex\"]\n";
+        let before = "language = \"en\"\n";
         let after = rewrite_kv_lines(before, &theme_update("gruvbox"));
-        assert!(after.contains("hidden_agents = [\"codex\"]"));
+        assert!(after.contains("language = \"en\""));
         assert!(after.contains("theme = \"gruvbox\""));
     }
 
@@ -263,6 +207,23 @@ mod tests {
         assert_eq!(parse_bool("true"), Some(true));
         assert_eq!(parse_bool("False"), Some(false));
         assert_eq!(parse_bool("nope"), None);
+    }
+
+    #[test]
+    fn parse_org_limits_basic() {
+        let m = parse_org_limits("PhishSpot:3000,NovaBPM:50000");
+        assert_eq!(m.get("PhishSpot"), Some(&3000));
+        assert_eq!(m.get("NovaBPM"), Some(&50000));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn parse_org_limits_skips_malformed_entries() {
+        let m = parse_org_limits("good:100,malformed,empty:,:200,space org : 7 , bad:not-num");
+        // Only the valid `good:100` and `space org:7` survive.
+        assert_eq!(m.get("good"), Some(&100));
+        assert_eq!(m.get("space org"), Some(&7));
+        assert_eq!(m.len(), 2);
     }
 
     #[test]

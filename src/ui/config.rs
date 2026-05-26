@@ -1,29 +1,28 @@
-use crate::app::App;
-use crate::locale::t;
-use crate::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
+use crate::app::App;
+use crate::theme::Theme;
+
 pub(crate) fn draw_config_overlay(f: &mut Frame, app: &App, theme: &Theme) {
     let area = f.area();
 
     let popup_w = 50u16.min(area.width.saturating_sub(4));
-    let popup_h = 15u16.min(area.height.saturating_sub(4));
+    let popup_h = 13u16.min(area.height.saturating_sub(4));
     let x = (area.width.saturating_sub(popup_w)) / 2;
     let y = (area.height.saturating_sub(popup_h)) / 2;
     let popup = Rect::new(x, y, popup_w, popup_h);
 
     f.render_widget(Clear, popup);
 
-    let config_title = t("config.title");
     let block = Block::default()
         .style(Style::default().bg(theme.main_bg))
         .title(
             Line::from(vec![Span::styled(
-                config_title.clone(),
+                " config ",
                 Style::default()
                     .fg(theme.title)
                     .add_modifier(Modifier::BOLD),
@@ -42,43 +41,13 @@ pub(crate) fn draw_config_overlay(f: &mut Frame, app: &App, theme: &Theme) {
         popup.height.saturating_sub(2),
     );
 
-    let theme_label = t("config.theme");
-    let on_str = t("config.on");
-    let off_str = t("config.off");
-    let items: Vec<(String, String)> = vec![
-        (theme_label, app.theme.name.to_string()),
-        (
-            t("config.context_panel"),
-            toggle_str(&on_str, &off_str, app.show_context),
-        ),
-        (
-            t("config.quota_panel"),
-            toggle_str(&on_str, &off_str, app.show_quota),
-        ),
-        (
-            t("config.tokens_panel"),
-            toggle_str(&on_str, &off_str, app.show_tokens),
-        ),
-        (
-            t("config.projects_panel"),
-            toggle_str(&on_str, &off_str, app.show_projects),
-        ),
-        (
-            t("config.ports_panel"),
-            toggle_str(&on_str, &off_str, app.show_ports),
-        ),
-        (
-            t("config.sessions_panel"),
-            toggle_str(&on_str, &off_str, app.show_sessions),
-        ),
-        (
-            t("config.mcp_panel"),
-            toggle_str(&on_str, &off_str, app.show_mcp),
-        ),
+    let items: Vec<(&'static str, String)> = vec![
+        ("theme", app.theme.name.to_string()),
+        ("quota panel", toggle_str(app.show_quota)),
+        ("runs panel", toggle_str(app.show_runs)),
     ];
 
-    let mut lines = Vec::new();
-    lines.push(Line::from(""));
+    let mut lines = vec![Line::from("")];
 
     for (i, (label, value)) in items.iter().enumerate() {
         let selected = i == app.config_selected;
@@ -114,14 +83,10 @@ pub(crate) fn draw_config_overlay(f: &mut Frame, app: &App, theme: &Theme) {
     }
 
     lines.push(Line::from(""));
-    let change_label = t("config.change");
-    let close_label = t("config.close");
     lines.push(Line::from(Span::styled(
         format!(
-            " abtop v{}  {}  Esc {}",
-            env!("CARGO_PKG_VERSION"),
-            change_label,
-            close_label
+            " ghtop v{}  Enter to change  Esc to close",
+            env!("CARGO_PKG_VERSION")
         ),
         Style::default().fg(theme.graph_text),
     )));
@@ -129,10 +94,6 @@ pub(crate) fn draw_config_overlay(f: &mut Frame, app: &App, theme: &Theme) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn toggle_str(on_str: &str, off_str: &str, v: bool) -> String {
-    if v {
-        on_str.to_string()
-    } else {
-        off_str.to_string()
-    }
+fn toggle_str(v: bool) -> String {
+    if v { "on".into() } else { "off".into() }
 }

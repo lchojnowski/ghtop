@@ -1,15 +1,12 @@
-use crate::app::App;
-use crate::locale::t;
-use crate::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-/// Items rendered in the `v` overlay. The `key` char is the hotkey accepted
-/// while the overlay is open; `accessor` returns the current on/off state for
-/// rendering the indicator.
+use crate::app::App;
+use crate::theme::Theme;
+
 pub(crate) struct ViewItem {
     pub key: char,
     pub label: &'static str,
@@ -27,63 +24,18 @@ pub(crate) fn items(app: &App) -> Vec<ViewItem> {
     let bool_state = |b: bool| if b { On } else { Off };
     vec![
         ViewItem {
-            key: 'T',
-            label: t("view.tree_view").leak(),
-            state: bool_state(app.tree_view),
-        },
-        ViewItem {
-            key: 'l',
-            label: t("view.timeline").leak(),
-            state: bool_state(app.show_timeline),
-        },
-        ViewItem {
-            key: 'f',
-            label: t("view.file_audit").leak(),
-            state: bool_state(app.show_file_audit),
-        },
-        ViewItem {
             key: '1',
-            label: t("view.context_panel").leak(),
-            state: bool_state(app.show_context),
-        },
-        ViewItem {
-            key: '2',
-            label: t("view.quota_panel").leak(),
+            label: "quota panel",
             state: bool_state(app.show_quota),
         },
         ViewItem {
-            key: '3',
-            label: t("view.tokens_panel").leak(),
-            state: bool_state(app.show_tokens),
-        },
-        ViewItem {
-            key: '4',
-            label: t("view.projects_panel").leak(),
-            state: bool_state(app.show_projects),
-        },
-        ViewItem {
-            key: '5',
-            label: t("view.ports_panel").leak(),
-            state: bool_state(app.show_ports),
-        },
-        ViewItem {
-            key: '6',
-            label: t("view.sessions_panel").leak(),
-            state: bool_state(app.show_sessions),
-        },
-        ViewItem {
-            key: '7',
-            label: t("view.mcp_servers_panel").leak(),
-            state: bool_state(app.show_mcp),
-        },
-        ViewItem {
-            key: 'M',
-            label: t("view.mcp_session_hide").leak(),
-            state: bool_state(app.mcp_suppress_sessions),
+            key: '2',
+            label: "runs panel",
+            state: bool_state(app.show_runs),
         },
         ViewItem {
             key: 't',
-            label: t("view.cycle_theme").leak(),
+            label: "cycle theme",
             state: Action,
         },
     ]
@@ -100,12 +52,11 @@ pub(crate) fn draw_view_overlay(f: &mut Frame, app: &App, theme: &Theme) {
 
     f.render_widget(Clear, popup);
 
-    let view_title = t("view.title");
     let block = Block::default()
         .style(Style::default().bg(theme.main_bg))
         .title(
             Line::from(vec![Span::styled(
-                view_title.clone(),
+                " view ",
                 Style::default()
                     .fg(theme.title)
                     .add_modifier(Modifier::BOLD),
@@ -124,16 +75,12 @@ pub(crate) fn draw_view_overlay(f: &mut Frame, app: &App, theme: &Theme) {
         popup.height.saturating_sub(2),
     );
 
-    let on_str = t("view.on");
-    let off_str = t("view.off");
-    let action_str = t("view.action");
-
     let mut lines: Vec<Line> = Vec::with_capacity(entries.len() + 2);
     for item in &entries {
         let (state_str, state_style) = match item.state {
-            ViewState::On => (on_str.clone(), Style::default().fg(theme.proc_misc)),
-            ViewState::Off => (off_str.clone(), Style::default().fg(theme.inactive_fg)),
-            ViewState::Action => (action_str.clone(), Style::default().fg(theme.session_id)),
+            ViewState::On => ("on", Style::default().fg(theme.proc_misc)),
+            ViewState::Off => ("off", Style::default().fg(theme.inactive_fg)),
+            ViewState::Action => ("→", Style::default().fg(theme.session_id)),
         };
         lines.push(Line::from(vec![
             Span::styled(
@@ -150,9 +97,8 @@ pub(crate) fn draw_view_overlay(f: &mut Frame, app: &App, theme: &Theme) {
         ]));
     }
     lines.push(Line::from(""));
-    let key_toggle = t("view.key_toggle");
     lines.push(Line::from(Span::styled(
-        key_toggle,
+        "press key to toggle / Esc to close",
         Style::default().fg(theme.graph_text),
     )));
 

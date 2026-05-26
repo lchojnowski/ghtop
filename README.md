@@ -1,160 +1,157 @@
-# abtop
+# ghtop
 
-**Like [btop](https://github.com/aristocratos/btop), but for your AI coding agents.**
+**Like [btop](https://github.com/aristocratos/btop), but for your GitHub Actions runs.**
 
-See every Claude Code, Codex CLI, and OpenCode session at a glance — token usage, context window %, rate limits, child processes, open ports, and more.
-Claude Code, Codex CLI, and OpenCode sessions are discovered from local process/file state, so multiple active profiles are supported across macOS, Linux, and Windows.
-
-![demo](https://raw.githubusercontent.com/graykode/abtop/main/assets/demo.gif)
+See every workflow run across your repos at a glance — what's in progress,
+what just failed, API quota and Actions minutes used, per-repo success
+rate. All driven by the `gh` CLI, so auth is handled for you.
 
 ## Why
 
-- Running 3+ agents across projects? See them all in one screen.
-- Hitting rate limits? Watch your quota in real-time.
-- Agent spawned a server and forgot to kill it? Orphan port detection.
-- Context window filling up? Per-session % bars with warnings.
+- Running CI across 10+ repos? Watch them all in one screen.
+- Want to know which workflow just broke without leaving the terminal?
+- Burning through Actions minutes across multiple orgs? See per-org usage
+  at a glance.
 
-All read-only. No API keys. No auth.
+## Requirements
+
+- The [`gh` CLI](https://cli.github.com/), installed and authenticated
+  (`gh auth login`). ghtop checks this on startup and exits with a
+  pointer if it isn't.
+- A terminal at least 80×24 (60×18 with degraded layout). 120×40 or
+  larger is recommended.
 
 ## Install
-
-### macOS / Linux
-
-```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/graykode/abtop/releases/latest/download/abtop-installer.sh | sh
-```
 
 ### Cargo
 
 ```bash
-cargo install abtop
+cargo install ghtop
 ```
 
-### Windows
+### From source
 
-Native support — no WSL required. Uses `sysinfo` for process info and `netstat -ano` for listening ports.
-
-```powershell
-powershell -c "irm https://github.com/graykode/abtop/releases/latest/download/abtop-installer.ps1 | iex"
+```bash
+git clone https://github.com/graykode/ghtop
+cd ghtop
+cargo install --path .
 ```
-
-Or `cargo install abtop` from any terminal with Git in PATH. Claude Code config is resolved automatically from `%USERPROFILE%\.claude`.
-
-### Other
-
-Pre-built binaries for all platforms are available on the [GitHub Releases](https://github.com/graykode/abtop/releases) page.
 
 ## Usage
 
 ```bash
-abtop                    # Launch TUI
-abtop --once             # Print snapshot and exit
-abtop --setup            # Install rate limit collection hook
-abtop --theme dracula    # Launch with a specific theme
+ghtop                          # Launch TUI
+ghtop --once                   # Print a one-shot run table and exit
+ghtop --repo owner/name        # Scope to a single repo, skip discovery
+ghtop --theme dracula          # Launch with a specific theme
+ghtop --demo                   # Populate synthetic data (no gh required)
 ```
 
-Recommended terminal size: **120x40** or larger. Minimum 80x24 — panels hide gracefully when small.
+## What you see
 
-### tmux
-
-abtop works standalone, but running inside tmux unlocks session jumping — press `Enter` to switch directly to the pane running that agent.
-
-```bash
-tmux new -s work
-# pane 0: abtop
-# pane 1: claude (project A)
-# pane 2: claude (project B)
-# → Enter on a session in abtop jumps to its pane
+```
+┌─ ghtop v0.5.0   runs 20   in-progress 1   failures/24h 3                 14:22 ─┐
+├─ ²quota ────────────────────────────────────────────────────────────────────────┤
+│ API   ■■■■■■  67%  1640/5000  in 38m                                            │
+│                                                                                 │
+│ ACTIONS minutes (per org)                                                       │
+│   PhishSpot                  1889 min                                           │
+│   NovaBPM                     421 min                                           │
+│   anyrobotcom                   0 min                                           │
+├─ ⁶runs ─────────────────────────────────────────────────────────────────────────┤
+│  S REPO                 WORKFLOW          BRANCH    EVENT  AGE       DUR        │
+│► ● owner/webshop        CI                main      push   30s ago   30s        │
+│  ●                      ├─ build                                     30s        │
+│  ⏸                      └─ lint                                                 │
+│  ✓ owner/api-server     Release           main      push   3m ago    2m25s      │
+│  ✗ owner/ml-pipeline    CI                feat/x    pr     10m ago   3m35s      │
+│  ⏱ owner/infra          Deploy            main      push   2h ago    7m01s      │
+│─────────────────────────────────────────────────────────────────────────────────│
+│● owner/webshop  #412  workflow CI  event push  branch main                      │
+│commit 0abc2bf  feat(checkout): retry stripe webhooks on 5xx                     │
+└─ ↑↓ select  r refresh  v view  c config  ? help  q quit ───────────────────────┘
 ```
 
-## Supported Agents
+### Panels
 
-| Feature           | Claude Code | Codex CLI | OpenCode |
-| ----------------- | :---------: | :-------: | :------: |
-| Session Discovery |     ✅      |    ✅     |    ✅    |
-| Token Tracking    |     ✅      |    ✅     |    ✅    |
-| Context Window %  |     ✅      |    ✅     |    ❌    |
-| Status Detection  |     ✅      |    ✅     |    ✅    |
-| Current Task      |     ✅      |    ✅     |    ❌    |
-| Rate Limit        |     ✅      |    ✅     |    ❌    |
-| Git Status        |     ✅      |    ✅     |    ✅    |
-| Children / Ports  |     ✅      |    ✅     |    ✅    |
-| Subagents         |     ✅      |    ❌     |    ❌    |
-| Memory Status     |     ✅      |    ❌     |    ❌    |
+- **quota** — REST API rate limit (with reset countdown) plus an
+  Actions-minutes row per organisation the token has billing visibility
+  into. Orgs without access are silently omitted.
+- **runs** — Scrollable run table across every active repo, sorted newest
+  first. The selected (or in-progress) row expands to show its jobs.
 
-OpenCode support reads the local SQLite database at `~/.local/share/opencode/opencode.db` and requires `sqlite3` in `PATH`.
+## Key bindings
 
-## Themes
-
-12 built-in themes, including 4 colorblind-friendly options (`high-contrast`, `protanopia`, `deuteranopia`, `tritanopia`). Press `t` to cycle at runtime, or launch with `--theme <name>`. Your choice is saved to `~/.config/abtop/config.toml`.
-
-| btop (default) | dracula | catppuccin |
-|:-:|:-:|:-:|
-| ![btop](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/btop.png) | ![dracula](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/dracula.png) | ![catppuccin](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/catppuccin.png) |
-
-| tokyo-night | gruvbox | nord |
-|:-:|:-:|:-:|
-| ![tokyo-night](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/tokyo-night.png) | ![gruvbox](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/gruvbox.png) | ![nord](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/nord.png) |
-
-Colorblind-friendly themes:
-
-| high-contrast | protanopia |
-|:-:|:-:|
-| ![high-contrast](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/high-contrast.png) | ![protanopia](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/protanopia.png) |
-
-| deuteranopia | tritanopia |
-|:-:|:-:|
-| ![deuteranopia](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/deuteranopia.png) | ![tritanopia](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/tritanopia.png) |
-
-Light themes (`light` — Solarized cream, `white` — GitHub-style pure white) for bright terminals:
-
-| light | white |
-|:-:|:-:|
-| ![light](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/light.png) | ![white](https://raw.githubusercontent.com/graykode/abtop/main/assets/themes/white.png) |
+| Key                | Action                                          |
+|--------------------|-------------------------------------------------|
+| `↑`/`↓` or `k`/`j` | Select run                                      |
+| `r`                | Force refresh                                   |
+| `t`                | Cycle theme                                     |
+| `1` / `2`          | Toggle quota / runs panel                       |
+| `c`                | Open config overlay                             |
+| `v`                | Open view leader overlay                        |
+| `?`                | Open help overlay                               |
+| `q`                | Quit                                            |
 
 ## Configuration
 
-`~/.config/abtop/config.toml` supports:
+`~/.config/ghtop/config.toml`:
 
 ```toml
 theme = "btop"
-# Hide specific agent CLIs from the TUI (case-insensitive).
-# Useful if you only use one agent and want a cleaner view.
-hidden_agents = ["codex"]
-# UI language. Omit or leave empty to auto-detect from LANG.
-language = "zh"
+show_quota = true
+show_runs = true
+
+# Override the auto-detected cap for specific orgs. ghtop normally reads
+# `gh api /orgs/{org}` to pick the plan's included minutes (2000 Free /
+# 3000 Team / 50000 Enterprise) and `…/settings/billing/budgets` to add
+# any extra spend authorisation. Use this only when you know better
+# (custom plan, runner mix that breaks the $0.008/min Linux assumption).
+# org_limits = "PhishSpot:3000,NovaBPM:50000"
+
+# Optional: pin UI language. Omit to auto-detect from LANG.
+# language = "en"
 ```
 
-### Supported Languages
+The config is rewritten in place whenever you cycle a theme (`t`) or
+toggle a panel (`1` / `2`). Unknown keys and comments are preserved.
 
-| Code | Language            |
-| ---- | ------------------- |
-| `en` | English (default)   |
-| `zh` | Simplified Chinese  |
+## How it works
 
-When `language` is unset, abtop auto-detects from `LANG` — any value starting with `zh` switches to Simplified Chinese, otherwise English.
+ghtop runs four classes of `gh` calls:
 
-## Key Bindings
+1. **Repo discovery** (every 10 s) — `gh repo list --limit 100 --json
+   nameWithOwner,pushedAt,isArchived,defaultBranchRef`. Drops archived
+   repos and repos with no push in the last 30 days.
+2. **Run polling** — `gh run list --repo {owner}/{name} --limit 10
+   --json …`. Every 10 s for the full active set; every 2 s for "hot"
+   repos with an in-progress run.
+3. **API quota** (every 10 s) — `gh api /rate_limit` for the REST core
+   bucket.
+4. **Per-org Actions billing** (every 10 s) — `gh api /user/orgs` then
+   `gh api /organizations/{org}/settings/billing/usage?year=…&month=…`
+   for each org, summing Actions Minutes line items.
+5. **Per-org plan cap** (once per org per session) — `gh api /orgs/{org}`
+   reads `plan.name`; `gh api /organizations/{org}/settings/billing/budgets`
+   reads the `actions` budget. Together they give the auto-detected
+   "available" number rendered as `used / total min  pct%`. Orgs ghtop
+   can't read billing for are silently skipped; orgs with unknown plans
+   render as `used min` with no ratio.
 
-| Key                | Action                               |
-| ------------------ | ------------------------------------ |
-| `↑`/`↓` or `k`/`j` | Select session                       |
-| `Enter`            | Jump to session terminal (tmux only) |
-| `x`                | Kill selected session                |
-| `X`                | Kill all orphan ports                |
-| `t`                | Cycle theme                          |
-| `1`–`5`            | Toggle panel visibility              |
-| `Esc`              | Open/close config page               |
-| `q`                | Quit                                 |
-| `r`                | Force refresh                        |
+No direct HTTP, no token reading. Everything goes through `gh`.
 
 ## Privacy
 
-abtop reads local files and local process/open-file metadata only. No API keys, no auth. Tool names and file paths are shown in the UI, but file contents and prompt text are never displayed. Session summaries are generated via `claude --print`, which makes its own API call — this is the only indirect network usage.
+ghtop reads workflow *metadata* only — repo names, workflow names,
+branches, commit subjects, conclusions, timestamps, URLs. It never reads
+job logs, never downloads artifacts, never opens sockets directly, and
+never persists data outside `~/.config/ghtop/config.toml`.
 
 ## Acknowledgements
 
-Huge thanks to [@tbouquet](https://github.com/tbouquet) for driving much of abtop's recent shape — themes, config overlay and panel toggles, session filtering, subagent tree view, the context window gauge with compaction detection, plus a steady stream of fixes and security hardening along the way.
+ghtop began as a pivot of [abtop](https://github.com/graykode/abtop), the
+AI-coding-agent monitor. The ratatui chassis, theme system, layout
+engine, and snapshot mode all started life there.
 
 ## License
 
