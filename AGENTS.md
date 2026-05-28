@@ -82,28 +82,40 @@ same way at every terminal width.
 Every byte of data comes from the `gh` CLI. No direct HTTP, no token
 handling — `gh` owns auth.
 
+Almost every fetch is a **conditional GET** via `gh api -i` carrying
+`If-None-Match: <last-etag>` (see `gh_api_conditional` in
+`collector/gh.rs`). A `304 Not Modified` reply costs **no** REST quota, so
+polling an unchanged resource is effectively free. ETags are kept per
+request path in `GhCollector.etags`; a `200` updates the stored ETag, a
+`304` reuses the cached parse. Cadence is per-class and clock-driven (see
+the Cadence section), tunable via `CollectorConfig`.
+
 ### 1. Repo discovery
 
 ```bash
-gh repo list --limit 100 --json nameWithOwner,pushedAt,isArchived,defaultBranchRef
+gh api -i /user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=pushed&direction=desc
 ```
 
-Refreshed on the slow tick (every 5th poll ≈ 10 s). Archived repos and repos
-with no push in the last 30 days are dropped from the active set.
+`/user/repos` (not `gh repo list`) so org-owned repos are included.
+Refreshed every `interval_repos` (default 5 min), conditional. Archived
+repos and repos with no push in `stale_push_secs` (default 7 days) are
+dropped; the remainder is sorted by push recency and truncated to
+`max_repos` (default 20) — a hard ceiling on run-list fan-out.
 `--repo owner/name` overrides discovery and pins to a single repo.
 
 ### 2. Workflow runs
 
 ```bash
-gh run list --repo {owner}/{repo} --limit 10 \
-  --json databaseId,number,headBranch,event,status,conclusion,\
-         displayTitle,workflowName,createdAt,updatedAt,url,headSha
+gh api -i /repos/{owner}/{repo}/actions/runs?per_page={runs_per_repo}
 ```
 
-Slow tick: poll every active repo. Fast tick (every ~2 s): only re-poll
-repos that had an in-progress run last cycle — the "hot" set. Typical
-steady-state spend is 1 call/tick × ~5 hot repos ≈ 150 calls/hr, well
-under the 5 000/hr REST quota.
+The ETag-capable REST endpoint (the `gh run list` CLI can't surface an
+ETag). Full active set every `interval_runlist` (default 15 s); "hot"
+repos with an in-progress run every `interval_hot` (default 5 s). Parsed
+rows live in `GhCollector.runs_by_repo` keyed by repo and flattened into
+`state.runs` each tick; a 304 leaves a repo's entry untouched. Job/step
+detail uses the matching `…/actions/runs/{id}/jobs` endpoint (also
+conditional), throttled per run; completed runs are cached to disk.
 
 ### 3. API rate limit
 
@@ -111,7 +123,12 @@ under the 5 000/hr REST quota.
 gh api /rate_limit
 ```
 
-Core bucket only — feeds the top row of the quota panel.
+Core bucket only — feeds the top row of the quota panel. This endpoint is
+free (never counts against quota), so it's polled every ~15 s and also
+drives backoff: below `conserve_pct` remaining ghtop sheds billing +
+widens the run-list interval, below `critical_pct` it keeps only active
+runs, and when exhausted it pauses all paid calls until the reset (shown
+as a banner). State lives in `GhState.paused_until`.
 
 ### 4. Per-org Actions billing
 
@@ -173,14 +190,28 @@ Timestamps are ISO 8601 from `gh`; parsed via `chrono::DateTime::parse_from_rfc3
 
 ## Polling cadence
 
+`main.rs::run_app` is a dumb ~2 s heartbeat that queues a tick on the
+background worker; navigation keys queue ticks too. The worker **coalesces**
+its request backlog (drains to the freshest before each `collect()`), so a
+burst of keystrokes collapses to one refresh.
+
+All cadence lives inside `GhCollector::collect()` and is clock-driven: each
+class has its own next-due timestamp (`next_repos`, `next_runlist`,
+`next_hot`, `next_billing`, `next_rate`) compared against `now_secs()`, so
+ticking more often than a class is due is a cheap no-op. Defaults
+(`CollectorConfig`, all overridable via config.toml / env):
+
 ```
-SLOW_POLL_INTERVAL = 5 ticks  (≈ 10 s)
-fast tick (every ~2 s)        → re-poll hot repos
-slow tick (every 5th call)    → re-poll every active repo + quota + billing
+repo discovery   interval_repos     300 s
+run-list sweep   interval_runlist    15 s   (ETag-guarded → usually free)
+hot/active runs  interval_hot         5 s
+org billing      interval_billing   300 s
+rate limit       (const)             15 s   (free endpoint)
+selected jobs    interval_selected    3 s   (min spacing per run)
 ```
 
-The 2 s fast tick is driven by `main.rs::run_app`'s event loop, the same
-shape used in the original `abtop`.
+Backoff widens/drops classes under quota pressure and pauses everything
+when exhausted (see "API rate limit" above).
 
 ## Key bindings
 
@@ -282,10 +313,16 @@ never persists data outside `~/.config/ghtop/config.toml`.
 
 ## Gotchas
 
-- **First tick is slow.** Cold start enumerates every active repo (~500
-  ms × N repos). Steady state is fast because only "hot" repos re-poll.
-- **API budget.** Worst case is ~N repos / 10 s during slow ticks. With
-  ~30 active repos that's still well under the 5 000/hr REST quota.
+- **First tick is expensive, the rest are cheap.** Cold start has no ETags,
+  so the first sweep pays one request per repo (a `200` each). After that
+  every unchanged repo returns `304` and costs nothing — the live smoke test
+  asserts the second sweep makes strictly fewer paid requests than the
+  first.
+- **API budget.** Steady state with idle CI is near-zero paid requests/hr
+  (all 304s); a busy account stays in the low hundreds/hr, far under the
+  5 000/hr quota. Backoff guarantees ghtop never drives the quota to 0:
+  watch `paid_requests`/`free_requests` (via `request_counts()`) when
+  reasoning about cost.
 - **Actions billing requires `user` scope.** Tokens minted by `gh auth
   login` default to `repo,read:org` — the column is `None` until the
   user runs `gh auth refresh -s user`.

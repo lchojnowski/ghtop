@@ -51,6 +51,28 @@ pub(crate) fn draw_quota_panel_active(
 
     lines.push(api_line(quota, &cpu_grad, inner.width as usize, theme));
 
+    // Backoff banner: when the REST quota is exhausted we pause paid polling
+    // until the reset. Surface it so the empty/stale panels read as
+    // intentional rather than broken.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if app.gh_state.paused_until > now {
+        let resume = format_reset_time(app.gh_state.paused_until);
+        let msg = if resume.is_empty() {
+            " ! quota exhausted — polling paused".to_string()
+        } else {
+            format!(" ! quota exhausted — resumes {}", resume)
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default()
+                .fg(theme.status_fg)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     lines.push(Line::from(""));
     let period_label = if quota.orgs_period.is_empty() {
         " ACTIONS minutes — this month".to_string()

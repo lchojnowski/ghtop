@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::collector::CollectorConfig;
+
 #[derive(Clone, Copy)]
 pub struct PanelVisibility {
     pub quota: bool,
@@ -26,6 +28,11 @@ pub struct AppConfig {
     /// API doesn't expose them). Parsed from
     /// `org_limits = "PhishSpot:3000,NovaBPM:50000"`.
     pub org_limits: HashMap<String, u64>,
+    /// Polling cadence + scope + backoff thresholds for the collector.
+    /// Defaults are the "balanced" profile; every field is overridable via
+    /// `poll_*_secs`, `stale_push_days`, `max_repos`, `runs_per_repo`,
+    /// `conserve_pct`, `critical_pct` keys (and a few env vars in `main`).
+    pub collector: CollectorConfig,
 }
 
 impl Default for AppConfig {
@@ -35,6 +42,7 @@ impl Default for AppConfig {
             panels: PanelVisibility::default(),
             language: String::new(),
             org_limits: HashMap::new(),
+            collector: CollectorConfig::default(),
         }
     }
 }
@@ -54,6 +62,12 @@ pub fn load_config() -> AppConfig {
         Err(_) => return AppConfig::default(),
     };
 
+    parse_config(&content)
+}
+
+/// Parse a config body into an `AppConfig`. Split out from `load_config` so
+/// it can be unit-tested without touching the filesystem.
+fn parse_config(content: &str) -> AppConfig {
     let mut config = AppConfig::default();
     for line in content.lines() {
         let line = line.trim();
@@ -75,6 +89,58 @@ pub fn load_config() -> AppConfig {
                 "show_quota" => config.panels.quota = parse_bool(val).unwrap_or(true),
                 "show_runs" => config.panels.runs = parse_bool(val).unwrap_or(true),
                 "org_limits" => config.org_limits = parse_org_limits(val),
+                // Collector cadence / scope / backoff knobs. Malformed
+                // values are ignored, leaving the balanced default.
+                "poll_repos_secs" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.interval_repos = v;
+                    }
+                }
+                "poll_billing_secs" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.interval_billing = v;
+                    }
+                }
+                "poll_runs_secs" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.interval_runlist = v;
+                    }
+                }
+                "poll_hot_secs" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.interval_hot = v;
+                    }
+                }
+                "poll_selected_secs" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.interval_selected = v;
+                    }
+                }
+                "stale_push_days" => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        config.collector.stale_push_secs = v * 24 * 3600;
+                    }
+                }
+                "max_repos" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.max_repos = v;
+                    }
+                }
+                "runs_per_repo" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.runs_per_repo = v;
+                    }
+                }
+                "conserve_pct" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.conserve_pct = v;
+                    }
+                }
+                "critical_pct" => {
+                    if let Ok(v) = val.parse() {
+                        config.collector.critical_pct = v;
+                    }
+                }
                 _ => {}
             }
         }
@@ -207,6 +273,39 @@ mod tests {
         assert_eq!(parse_bool("true"), Some(true));
         assert_eq!(parse_bool("False"), Some(false));
         assert_eq!(parse_bool("nope"), None);
+    }
+
+    #[test]
+    fn parse_config_reads_collector_knobs_and_ignores_malformed() {
+        let body = "\
+poll_runs_secs = 60
+poll_repos_secs = 600
+stale_push_days = 3
+max_repos = 10
+runs_per_repo = 8
+conserve_pct = 0.15
+critical_pct = not_a_number
+";
+        let cfg = parse_config(body);
+        assert_eq!(cfg.collector.interval_runlist, 60);
+        assert_eq!(cfg.collector.interval_repos, 600);
+        assert_eq!(cfg.collector.stale_push_secs, 3 * 24 * 3600);
+        assert_eq!(cfg.collector.max_repos, 10);
+        assert_eq!(cfg.collector.runs_per_repo, 8);
+        assert!((cfg.collector.conserve_pct - 0.15).abs() < 1e-9);
+        // Malformed value left at the default.
+        let default = crate::collector::CollectorConfig::default();
+        assert!((cfg.collector.critical_pct - default.critical_pct).abs() < 1e-9);
+        // Untouched keys keep their defaults.
+        assert_eq!(cfg.collector.interval_hot, default.interval_hot);
+    }
+
+    #[test]
+    fn parse_config_empty_is_default() {
+        let cfg = parse_config("");
+        let default = crate::collector::CollectorConfig::default();
+        assert_eq!(cfg.collector.interval_runlist, default.interval_runlist);
+        assert_eq!(cfg.collector.max_repos, default.max_repos);
     }
 
     #[test]

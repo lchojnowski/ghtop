@@ -67,6 +67,9 @@ fn main() -> io::Result<()> {
         .map(collector::RepoScope::Single)
         .unwrap_or(collector::RepoScope::Auto);
 
+    // Polling cadence/scope: config.toml defaults, then env overrides.
+    let collector_cfg = with_env_overrides(cfg.collector.clone());
+
     // Auth gate: every non-demo path needs an authenticated `gh`. Fail
     // early with an actionable message instead of rendering an empty TUI.
     if !demo_mode && !collector::gh::gh_auth_status() {
@@ -90,7 +93,7 @@ fn main() -> io::Result<()> {
             demo::populate_demo(&mut app);
             print_snapshot(&app.gh_state, &app.org_limits);
         } else {
-            let mut collector = collector::GhCollector::new(scope);
+            let mut collector = collector::GhCollector::new(scope, collector_cfg);
             collector.collect(collector::TickScope::Fast, None);
             let selected = collector
                 .state()
@@ -111,7 +114,7 @@ fn main() -> io::Result<()> {
     let gh_handle = if demo_mode {
         None
     } else {
-        Some(collector::spawn_worker(scope))
+        Some(collector::spawn_worker(scope, collector_cfg))
     };
 
     let app_result = run_app(
@@ -128,6 +131,30 @@ fn main() -> io::Result<()> {
     let r3 = stdout().execute(LeaveAlternateScreen).map(|_| ());
 
     app_result.and(r1).and(r2).and(r3)
+}
+
+/// Apply env-var overrides (highest precedence) on top of the config-file
+/// collector settings. Only the most-tuned knobs are exposed via env.
+fn with_env_overrides(mut cfg: collector::CollectorConfig) -> collector::CollectorConfig {
+    if let Some(v) = std::env::var("GHTOP_POLL_RUNS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        cfg.interval_runlist = v;
+    }
+    if let Some(v) = std::env::var("GHTOP_MAX_REPOS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        cfg.max_repos = v;
+    }
+    if let Some(v) = std::env::var("GHTOP_STALE_PUSH_DAYS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        cfg.stale_push_secs = v * 24 * 3600;
+    }
+    cfg
 }
 
 fn run_app(

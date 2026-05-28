@@ -111,34 +111,60 @@ show_runs = true
 
 # Optional: pin UI language. Omit to auto-detect from LANG.
 # language = "en"
+
+# Polling cadence + scope (defaults shown). ghtop is frugal with the
+# REST quota — see "How it works" — but these let you tune it further.
+# poll_runs_secs    = 15    # all-repo run-list sweep (ETag-guarded)
+# poll_hot_secs     = 5     # repos with an in-progress run
+# poll_repos_secs   = 300   # repo discovery
+# poll_billing_secs = 300   # per-org Actions minutes
+# poll_selected_secs = 3    # min gap between selected-run job fetches
+# stale_push_days   = 7     # ignore repos with no push in this window
+# max_repos         = 20    # cap on repos polled (top-K by most recent push)
+# runs_per_repo     = 5     # run rows fetched per repo
+# conserve_pct      = 0.20  # start shedding work below this much quota left
+# critical_pct      = 0.05  # drop to active-runs-only below this
 ```
 
 The config is rewritten in place whenever you cycle a theme (`t`) or
 toggle a panel (`1` / `2`). Unknown keys and comments are preserved.
+A few knobs also take env overrides (highest precedence):
+`GHTOP_POLL_RUNS_SECS`, `GHTOP_MAX_REPOS`, `GHTOP_STALE_PUSH_DAYS`.
 
 ## How it works
 
-ghtop runs four classes of `gh` calls:
+ghtop polls GitHub through `gh` (no direct HTTP, no token reading), and is
+built to sip the REST quota rather than gulp it. Two ideas do most of the
+work:
 
-1. **Repo discovery** (every 10 s) — `gh repo list --limit 100 --json
-   nameWithOwner,pushedAt,isArchived,defaultBranchRef`. Drops archived
-   repos and repos with no push in the last 30 days.
-2. **Run polling** — `gh run list --repo {owner}/{name} --limit 10
-   --json …`. Every 10 s for the full active set; every 2 s for "hot"
-   repos with an in-progress run.
-3. **API quota** (every 10 s) — `gh api /rate_limit` for the REST core
-   bucket.
-4. **Per-org Actions billing** (every 10 s) — `gh api /user/orgs` then
-   `gh api /organizations/{org}/settings/billing/usage?year=…&month=…`
-   for each org, summing Actions Minutes line items.
-5. **Per-org plan cap** (once per org per session) — `gh api /orgs/{org}`
-   reads `plan.name`; `gh api /organizations/{org}/settings/billing/budgets`
-   reads the `actions` budget. Together they give the auto-detected
-   "available" number rendered as `used / total min  pct%`. Orgs ghtop
-   can't read billing for are silently skipped; orgs with unknown plans
-   render as `used min` with no ratio.
+- **Conditional requests (ETags).** Run-lists, repo discovery and job trees
+  are fetched with `gh api -i` carrying an `If-None-Match` header. When
+  nothing changed GitHub answers `304 Not Modified`, which **does not count
+  against the rate limit** — so polling an idle repo is effectively free.
+- **Per-class cadence.** Each data class refreshes on its own clock, and a
+  burst of navigation keystrokes is coalesced into a single refresh.
 
-No direct HTTP, no token reading. Everything goes through `gh`.
+The classes:
+
+1. **Repo discovery** (every `poll_repos_secs`, default 5 min) — conditional
+   `GET /user/repos`. Drops archived repos and repos with no push in the last
+   `stale_push_days` (default 7), then keeps the `max_repos` (default 20)
+   most-recently-pushed — a hard ceiling on fan-out.
+2. **Run polling** — conditional `GET /repos/{owner}/{repo}/actions/runs`.
+   The full active set every `poll_runs_secs` (default 15 s); "hot" repos
+   with an in-progress run every `poll_hot_secs` (default 5 s). Unchanged
+   repos cost nothing (304).
+3. **Job/step detail** — conditional `GET …/actions/runs/{id}/jobs` for the
+   selected and any in-progress run, throttled per run; completed runs are
+   cached to disk (immutable).
+4. **API quota** (every 15 s) — `gh api /rate_limit`. This endpoint is itself
+   free. When the remaining core quota drops below `conserve_pct` ghtop sheds
+   the least-urgent polling; below `critical_pct` it keeps only active runs;
+   when exhausted it pauses paid calls entirely and shows a banner until the
+   window resets.
+5. **Per-org Actions billing** (every `poll_billing_secs`, default 5 min) —
+   `gh api /user/orgs` then per-org `…/settings/billing/usage`. Plan caps
+   (`/orgs/{org}` + `…/budgets`) are read once per org per session.
 
 ## Privacy
 

@@ -1,3 +1,5 @@
 pub mod gh;
 
-pub use gh::{spawn_worker, GhCollector, GhHandle, GhState, RepoScope, TickScope};
+pub use gh::{
+    spawn_worker, CollectorConfig, GhCollector, GhHandle, GhState, RepoScope, TickScope,
+};

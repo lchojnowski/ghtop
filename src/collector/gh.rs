@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,9 @@ pub struct GhState {
     /// Epoch seconds of the last successful run-list refresh; 0 means
     /// "no data yet" (used to draw "loading…" instead of "no runs").
     pub last_refresh_at: u64,
+    /// Epoch seconds until which paid network is paused because the REST
+    /// quota was exhausted. 0 means "not paused". The UI shows a banner.
+    pub paused_until: u64,
 }
 
 /// Tick scope hint passed in from `App::tick`. Distinguishes fast (2 s)
@@ -108,6 +111,46 @@ struct RawRun {
     head_sha: String,
 }
 
+/// Shape of `GET /repos/{owner}/{repo}/actions/runs` — the ETag-capable REST
+/// endpoint we poll instead of `gh run list` (the CLI can't surface an ETag).
+/// Runs are nested under `workflow_runs` and use snake_case field names.
+#[derive(Debug, Deserialize)]
+struct RawRunsResponse {
+    #[serde(default)]
+    workflow_runs: Vec<RawRunRest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRunRest {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    run_number: u64,
+    #[serde(default)]
+    head_branch: String,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    /// Commit title shown in the Actions UI.
+    #[serde(default)]
+    display_title: String,
+    /// Run name — equals the workflow name in practice.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    /// Human (browser) URL. The REST `url` field is the API URL — don't use it.
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    head_sha: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawRateLimit {
     resources: RawResources,
@@ -152,19 +195,22 @@ struct RawJobsResponse {
     jobs: Vec<RawJob>,
 }
 
+/// One job from `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`.
+/// REST uses snake_case (`id`, `started_at`, `completed_at`), unlike the old
+/// `gh run view --json jobs` camelCase shape.
 #[derive(Debug, Deserialize)]
 struct RawJob {
-    #[serde(rename = "databaseId", default)]
-    database_id: u64,
+    #[serde(default)]
+    id: u64,
     #[serde(default)]
     name: String,
     #[serde(default)]
     status: String,
     #[serde(default)]
     conclusion: Option<String>,
-    #[serde(rename = "startedAt", default)]
+    #[serde(default)]
     started_at: String,
-    #[serde(rename = "completedAt", default)]
+    #[serde(default)]
     completed_at: Option<String>,
     #[serde(default)]
     steps: Vec<RawStep>,
@@ -193,50 +239,140 @@ struct DiscoveredRepo {
     pushed_at: u64,       // epoch seconds; 0 when unknown
 }
 
-const SLOW_POLL_INTERVAL: u32 = 5;
-/// Per-repo cap on rows pulled from `gh run list`.
-const RUNS_PER_REPO: u32 = 10;
-/// Repos with no push in this window are dropped from the active set.
-const STALE_PUSH_SECONDS: u64 = 30 * 24 * 3600;
+/// `/rate_limit` is free (never counts against quota), but each call still
+/// spawns a `gh` process — poll it on this cadence rather than every tick.
+const RATE_INTERVAL: u64 = 15;
+
+/// Tunable polling cadence + scope. Defaults are the "balanced" profile:
+/// responsive yet frugal. Every field is overridable from
+/// `~/.config/ghtop/config.toml` (and a few via env) — see `config.rs`.
+#[derive(Debug, Clone)]
+pub struct CollectorConfig {
+    /// Repo discovery (`/user/repos`) interval, seconds.
+    pub interval_repos: u64,
+    /// Org billing interval, seconds.
+    pub interval_billing: u64,
+    /// All-repo run-list sweep interval, seconds (ETag-guarded, usually free).
+    pub interval_runlist: u64,
+    /// Active/"hot" repo run-list interval, seconds.
+    pub interval_hot: u64,
+    /// Minimum spacing between job/annotation fetches for the selected run.
+    pub interval_selected: u64,
+    /// Repos with no push within this window are dropped from the active set.
+    pub stale_push_secs: u64,
+    /// Hard ceiling on repos polled, after the stale filter (top-K by push).
+    pub max_repos: usize,
+    /// Per-repo cap on workflow-run rows fetched.
+    pub runs_per_repo: u32,
+    /// Fraction of quota remaining below which we start conserving (skip
+    /// billing, widen run-list interval).
+    pub conserve_pct: f64,
+    /// Fraction of quota remaining below which we go critical (drop the
+    /// all-repo sweep + discovery, keep only active runs).
+    pub critical_pct: f64,
+}
+
+impl Default for CollectorConfig {
+    fn default() -> Self {
+        Self {
+            interval_repos: 300,
+            interval_billing: 300,
+            interval_runlist: 15,
+            interval_hot: 5,
+            interval_selected: 3,
+            stale_push_secs: 7 * 24 * 3600,
+            max_repos: 20,
+            runs_per_repo: 5,
+            conserve_pct: 0.20,
+            critical_pct: 0.05,
+        }
+    }
+}
+
+/// Quota-pressure level derived from the (free) rate-limit data. Ordered so
+/// `pressure < Pressure::Critical` reads naturally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pressure {
+    Normal,
+    Conserve,
+    Critical,
+    Exhausted,
+}
 
 /// The single collector for GitHub Actions. Replaces the
 /// `MultiCollector { Claude, Codex, OpenCode }` family.
 pub struct GhCollector {
     scope: RepoScope,
+    cfg: CollectorConfig,
     state: GhState,
-    tick_count: u32,
     repos: Vec<DiscoveredRepo>,
     /// "owner/name"s with an in-progress run on the previous tick.
-    /// Polled on fast ticks for snappy updates.
+    /// Polled on the fast (hot) cadence for snappy updates.
     hot_repos: HashSet<String>,
+    /// Latest parsed run rows per repo. Rebuilt into `state.runs` every
+    /// tick. A 304 (NotModified) on a repo's run-list leaves its entry
+    /// untouched — that's the whole point: unchanged repos cost no quota.
+    runs_by_repo: HashMap<String, Vec<WorkflowRun>>,
+    /// Last ETag seen per request path (run-lists, repo discovery, job
+    /// trees). Sent back as `If-None-Match`; GitHub answers 304 (free) when
+    /// the resource is unchanged. Evicted when a repo leaves the active set.
+    etags: HashMap<String, String>,
+    /// Epoch seconds of the last job-tree fetch per (repo, run_id), used to
+    /// throttle per-run job polling (and stop navigation spam re-firing it).
+    last_job_fetch: HashMap<(String, u64), u64>,
+    /// Per-class next-due timestamps (epoch seconds). 0 means "due now",
+    /// which is the cold-start state so the first tick does a full sweep.
+    next_repos: u64,
+    next_billing: u64,
+    next_runlist: u64,
+    next_hot: u64,
+    next_rate: u64,
+    /// Lifetime counters: requests that consumed quota (200) vs. free
+    /// (304). Used by the live smoke test and `--once` diagnostics.
+    paid_requests: u64,
+    free_requests: u64,
     /// Per-(repo, run_id) cached job/step trees for completed runs.
     /// Completed runs' job trees are immutable, so once we've seen them
     /// we never need to re-fetch.
     ///
-    /// Persisted to `~/.cache/ghtop/jobs_v2.json` on each slow tick when
-    /// dirty so the cache survives process restarts.
+    /// Persisted to `~/.cache/ghtop/jobs_v2.json` when dirty so the cache
+    /// survives process restarts.
     jobs_cache: HashMap<(String, u64), Vec<JobInfo>>,
     jobs_cache_dirty: bool,
     /// Per-org cached `(included_minutes, extra_minutes)`. Plans + budgets
     /// rarely change inside a session, so we fetch once and reuse for the
-    /// process lifetime. Avoids ~2× N orgs of extra `gh` calls per slow
-    /// tick, which would otherwise push us past the REST quota with many
-    /// orgs.
+    /// process lifetime.
     org_caps_cache: HashMap<String, (Option<u64>, u64)>,
 }
 
 impl GhCollector {
-    pub fn new(scope: RepoScope) -> Self {
+    pub fn new(scope: RepoScope, cfg: CollectorConfig) -> Self {
         Self {
             scope,
+            cfg,
             state: GhState::default(),
-            tick_count: SLOW_POLL_INTERVAL, // force a slow tick on first call
             repos: Vec::new(),
             hot_repos: HashSet::new(),
+            runs_by_repo: HashMap::new(),
+            etags: HashMap::new(),
+            last_job_fetch: HashMap::new(),
+            next_repos: 0,
+            next_billing: 0,
+            next_runlist: 0,
+            next_hot: 0,
+            next_rate: 0,
+            paid_requests: 0,
+            free_requests: 0,
             jobs_cache: load_jobs_cache(),
             jobs_cache_dirty: false,
             org_caps_cache: HashMap::new(),
         }
+    }
+
+    /// Lifetime `(paid, free)` request counts. Free = 304 Not Modified
+    /// (no quota cost). Used by the smoke test to prove ETags work.
+    pub fn request_counts(&self) -> (u64, u64) {
+        (self.paid_requests, self.free_requests)
     }
 
     pub fn scope(&self) -> &RepoScope {
@@ -255,40 +391,76 @@ impl GhCollector {
 
     /// One collection tick.
     ///
-    /// Behaviour:
-    /// - Slow tick (every 5th call, or first call after construction):
-    ///   refresh repo list + every active repo's runs + API quota.
-    /// - Fast tick: re-poll only repos in `hot_repos`.
+    /// Cadence is fully internal and clock-driven (see `CollectorConfig`):
+    /// each data class (repo discovery, run-lists, hot runs, billing) has
+    /// its own next-due timestamp, so the main loop can tick as often as it
+    /// likes — including a burst of navigation-driven ticks — without
+    /// triggering extra fetches. `TickScope` is ignored (kept for `--once`).
     ///
-    /// `selected` is the `(repo, run_id)` the user has highlighted in the
-    /// UI; its job/step detail is refreshed every tick so the tree under
-    /// the cursor stays live.
+    /// Most run-list/job fetches are conditional (ETag): a 304 costs no
+    /// quota, so polling unchanged repos is effectively free. When the
+    /// quota runs low we shed work by pressure level, and pause entirely
+    /// once exhausted, resuming after the reset.
+    ///
+    /// `selected` is the `(repo, run_id)` the user has highlighted; its
+    /// job/step detail is kept live (throttled to `interval_selected`).
     pub fn collect(
         &mut self,
         _scope: TickScope,
         selected: Option<(String, u64)>,
     ) -> &GhState {
-        let is_slow = self.tick_count >= SLOW_POLL_INTERVAL;
-        self.tick_count = if is_slow { 1 } else { self.tick_count + 1 };
+        let now = now_secs();
 
-        if is_slow {
-            self.refresh_repos();
-            self.refresh_all_runs();
-            self.state.quota = gh_rate_limit().unwrap_or(self.state.quota.clone());
-            self.refresh_org_billing();
-            self.state.quota.updated_at = now_secs();
-        } else {
-            self.refresh_hot_runs();
+        // The rate-limit endpoint is free, so keep it current on its own
+        // cadence; while paused, check every tick so we notice the reset.
+        let paused_before = now < self.state.paused_until;
+        if paused_before || now >= self.next_rate {
+            self.refresh_rate_limit(now);
+            self.next_rate = now + RATE_INTERVAL;
         }
 
+        self.update_backoff(now);
+        let pressure = self.pressure();
+        let paused = now < self.state.paused_until;
+
+        if !paused {
+            // Repo discovery — dropped under Critical/Exhausted pressure.
+            if now >= self.next_repos && pressure < Pressure::Critical {
+                self.refresh_repos();
+                self.evict_stale_caches();
+                self.next_repos = now + self.cfg.interval_repos;
+            }
+
+            // All-repo run-list sweep vs. hot-only refresh. The sweep is
+            // ETag-guarded (cheap) but still dropped under Critical so we
+            // keep quota for the runs the user is actively watching.
+            if now >= self.next_runlist && pressure < Pressure::Critical {
+                self.refresh_all_runs();
+                let mult = if pressure >= Pressure::Conserve { 4 } else { 1 };
+                self.next_runlist = now + self.cfg.interval_runlist * mult;
+                self.next_hot = now + self.cfg.interval_hot;
+            } else if now >= self.next_hot {
+                self.refresh_hot_runs();
+                self.next_hot = now + self.cfg.interval_hot;
+            }
+
+            // Org billing — slow-changing; dropped at the first sign of
+            // pressure since it's the least time-sensitive panel.
+            if now >= self.next_billing && pressure == Pressure::Normal {
+                self.refresh_org_billing();
+                self.next_billing = now + self.cfg.interval_billing;
+            }
+        }
+
+        self.rebuild_runs();
         self.recompute_hot_repos();
-        self.refresh_jobs_for_active_and_selected(selected);
+
+        if !paused {
+            self.refresh_jobs_for_active_and_selected(selected, now);
+        }
 
         // Flush the cache whenever it grew this tick. Steady state is a
-        // no-op (most ticks make no new completed-run discoveries); cold
-        // start writes a few times then stabilises. We deliberately do
-        // not gate this on the slow tick: `--once` only ticks at most a
-        // couple of times and we still want the cache persisted.
+        // no-op; cold start writes a few times then stabilises.
         if self.jobs_cache_dirty {
             save_jobs_cache(&self.jobs_cache);
             self.jobs_cache_dirty = false;
@@ -296,6 +468,55 @@ impl GhCollector {
 
         self.state.last_refresh_at = now_secs();
         &self.state
+    }
+
+    /// Refresh the (free) core rate-limit numbers without disturbing the
+    /// per-org billing rows already in `state.quota`.
+    fn refresh_rate_limit(&mut self, now: u64) {
+        if let Some(q) = gh_rate_limit() {
+            self.state.quota.core_used = q.core_used;
+            self.state.quota.core_limit = q.core_limit;
+            self.state.quota.core_resets_at = q.core_resets_at;
+            self.state.quota.updated_at = now;
+        }
+    }
+
+    /// Current quota pressure from the last-known rate-limit numbers.
+    fn pressure(&self) -> Pressure {
+        let limit = self.state.quota.core_limit;
+        if limit == 0 {
+            return Pressure::Normal; // unknown yet — don't throttle blind
+        }
+        let remaining = limit.saturating_sub(self.state.quota.core_used);
+        if remaining == 0 {
+            return Pressure::Exhausted;
+        }
+        let frac = remaining as f64 / limit as f64;
+        if frac < self.cfg.critical_pct {
+            Pressure::Critical
+        } else if frac < self.cfg.conserve_pct {
+            Pressure::Conserve
+        } else {
+            Pressure::Normal
+        }
+    }
+
+    /// Set or clear `state.paused_until` based on the freshest quota. When a
+    /// pause expires, re-arm every class to fire immediately on resume.
+    fn update_backoff(&mut self, now: u64) {
+        if self.pressure() == Pressure::Exhausted {
+            // Wait for the reset (plus tiny jitter so multiple ghtop
+            // instances don't stampede the moment the window rolls over).
+            let reset = self.state.quota.core_resets_at.max(now + 60);
+            self.state.paused_until = reset + (now % 7);
+        } else if self.state.paused_until != 0 && now >= self.state.paused_until {
+            // Pause elapsed and quota is no longer zero — resume hard.
+            self.state.paused_until = 0;
+            self.next_repos = 0;
+            self.next_runlist = 0;
+            self.next_billing = 0;
+            self.next_hot = 0;
+        }
     }
 
     /// Populate `WorkflowRun.jobs` for every in-progress run and (if
@@ -310,18 +531,21 @@ impl GhCollector {
     /// that are in-progress (their tree is mutating). New completed-run
     /// results get inserted into the cache and the dirty flag is set so
     /// the next slow tick flushes to disk.
-    fn refresh_jobs_for_active_and_selected(&mut self, selected: Option<(String, u64)>) {
-        // Step 1: re-hydrate from cache.
+    fn refresh_jobs_for_active_and_selected(
+        &mut self,
+        selected: Option<(String, u64)>,
+        now: u64,
+    ) {
+        // Step 1: re-hydrate completed runs from the persistent cache (free).
         for run in &mut self.state.runs {
-            if !run.jobs.is_empty() {
-                continue;
-            }
-            if let Some(cached) = self.jobs_cache.get(&(run.repo.clone(), run.run_id)) {
-                run.jobs = cached.clone();
+            if run.jobs.is_empty() {
+                if let Some(cached) = self.jobs_cache.get(&(run.repo.clone(), run.run_id)) {
+                    run.jobs = cached.clone();
+                }
             }
         }
 
-        // Step 2: collect fetch targets.
+        // Step 2: collect fetch targets — active runs plus the selected one.
         let mut targets: Vec<(String, u64)> = self
             .state
             .runs
@@ -336,41 +560,80 @@ impl GhCollector {
         }
 
         for (repo, run_id) in targets {
-            let needs_fetch = self
+            let (has_jobs, completed) = self
                 .state
                 .runs
                 .iter()
                 .find(|r| r.repo == repo && r.run_id == run_id)
-                .map(|r| r.jobs.is_empty() || r.status.is_active())
+                .map(|r| (!r.jobs.is_empty(), r.status == RunStatus::Completed))
+                .unwrap_or((false, false));
+
+            // Completed runs whose tree we already have are immutable —
+            // never re-fetch them.
+            if completed && has_jobs {
+                continue;
+            }
+
+            // Throttle: the selected run gets the tighter spacing; other
+            // active runs use the hot interval. This also absorbs the burst
+            // of ticks navigation produces (each just sees "too soon").
+            let is_selected = selected
+                .as_ref()
+                .map(|s| s.0 == repo && s.1 == run_id)
                 .unwrap_or(false);
-            if !needs_fetch {
-                continue;
-            }
-            let Some(jobs) = gh_run_view_jobs(&repo, run_id) else {
-                continue;
+            let spacing = if is_selected {
+                self.cfg.interval_selected
+            } else {
+                self.cfg.interval_hot
             };
-            // Mirror the fetch into both the live state and (for completed
-            // runs only) the persistent cache.
-            let mut completed = false;
-            if let Some(run) = self
-                .state
-                .runs
-                .iter_mut()
-                .find(|r| r.repo == repo && r.run_id == run_id)
-            {
-                run.jobs = jobs.clone();
-                completed = run.status == RunStatus::Completed;
+            if let Some(&last) = self.last_job_fetch.get(&(repo.clone(), run_id)) {
+                if now.saturating_sub(last) < spacing {
+                    continue;
+                }
             }
-            if completed {
-                self.jobs_cache.insert((repo, run_id), jobs);
-                self.jobs_cache_dirty = true;
+
+            // Conditional fetch on the ETag-capable jobs endpoint: a 304
+            // (unchanged in-progress run) costs no quota.
+            let path = jobs_path(&repo, run_id);
+            let etag = self.etags.get(&path).cloned();
+            match gh_api_conditional(&path, etag.as_deref()) {
+                CondResult::Modified { body, etag } => {
+                    self.paid_requests += 1;
+                    self.last_job_fetch.insert((repo.clone(), run_id), now);
+                    if let Some(e) = etag {
+                        self.etags.insert(path.clone(), e);
+                    }
+                    if let Ok(resp) = serde_json::from_slice::<RawJobsResponse>(&body) {
+                        let jobs = parse_jobs(resp.jobs);
+                        let mut done = false;
+                        if let Some(run) = self
+                            .state
+                            .runs
+                            .iter_mut()
+                            .find(|r| r.repo == repo && r.run_id == run_id)
+                        {
+                            run.jobs = jobs.clone();
+                            done = run.status == RunStatus::Completed;
+                        }
+                        if done {
+                            self.jobs_cache.insert((repo.clone(), run_id), jobs);
+                            self.jobs_cache_dirty = true;
+                        }
+                    }
+                }
+                CondResult::NotModified => {
+                    self.free_requests += 1;
+                    self.last_job_fetch.insert((repo.clone(), run_id), now);
+                }
+                CondResult::RateLimited | CondResult::Err => { /* keep existing */ }
             }
         }
 
         // Step 3: fetch annotations for failed jobs in the selected run.
         // Scoped narrowly because the detail pane is the only place
         // annotations are shown — fetching them for every run would burn
-        // quota for data nobody sees.
+        // quota for data nobody sees. The `annotations_fetched` flag makes
+        // this one fetch per failed job, not per tick.
         if let Some((repo, run_id)) = selected {
             self.refresh_annotations_for_selected(&repo, run_id);
         }
@@ -443,53 +706,124 @@ impl GhCollector {
                 }
                 self.state.auth_failed = false;
             }
-            RepoScope::Auto => match gh_repo_list() {
-                Some(repos) => {
-                    let cutoff = now_secs().saturating_sub(STALE_PUSH_SECONDS);
-                    self.repos = repos
-                        .into_iter()
-                        .filter(|r| r.pushed_at >= cutoff)
-                        .collect();
-                    self.state.auth_failed = false;
+            RepoScope::Auto => {
+                let etag = self.etags.get(REPO_LIST_PATH).cloned();
+                match gh_api_conditional(REPO_LIST_PATH, etag.as_deref()) {
+                    CondResult::Modified { body, etag } => {
+                        self.paid_requests += 1;
+                        if let Some(e) = etag {
+                            self.etags.insert(REPO_LIST_PATH.to_string(), e);
+                        }
+                        if let Ok(raw) = serde_json::from_slice::<Vec<RawRepo>>(&body) {
+                            let cutoff = now_secs().saturating_sub(self.cfg.stale_push_secs);
+                            let mut repos: Vec<DiscoveredRepo> = parse_repos(raw)
+                                .into_iter()
+                                .filter(|r| r.pushed_at >= cutoff)
+                                .collect();
+                            // Top-K by most-recent push: a hard ceiling on
+                            // run-list fan-out regardless of account size.
+                            repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
+                            repos.truncate(self.cfg.max_repos);
+                            self.repos = repos;
+                        }
+                        self.state.auth_failed = false;
+                    }
+                    CondResult::NotModified => {
+                        self.free_requests += 1;
+                        self.state.auth_failed = false;
+                    }
+                    // A 403 here is quota pressure, not an auth problem —
+                    // keep the prior repo set and let backoff handle it.
+                    CondResult::RateLimited => {}
+                    CondResult::Err => {
+                        self.state.auth_failed = true;
+                    }
                 }
-                None => {
-                    self.state.auth_failed = true;
-                }
-            },
+            }
         }
     }
 
     fn refresh_all_runs(&mut self) {
-        let mut all_runs: Vec<WorkflowRun> = Vec::new();
-        for repo in &self.repos {
-            if let Some(mut runs) = gh_run_list_for_repo(&repo.name) {
-                all_runs.append(&mut runs);
-            }
+        let repos: Vec<String> = self.repos.iter().map(|r| r.name.clone()).collect();
+        for repo in repos {
+            self.refresh_runs_for_repo(&repo);
         }
-        all_runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        self.state.runs = all_runs;
     }
 
     fn refresh_hot_runs(&mut self) {
         if self.hot_repos.is_empty() {
             return;
         }
-        // Replace each hot repo's rows in `state.runs`.
-        let mut updated_runs: Vec<WorkflowRun> = self
-            .state
-            .runs
-            .iter()
-            .filter(|r| !self.hot_repos.contains(&r.repo))
-            .cloned()
-            .collect();
+        let repos: Vec<String> = self.hot_repos.iter().cloned().collect();
+        for repo in repos {
+            self.refresh_runs_for_repo(&repo);
+        }
+    }
 
-        for repo in &self.hot_repos {
-            if let Some(mut runs) = gh_run_list_for_repo(repo) {
-                updated_runs.append(&mut runs);
+    /// Conditionally refresh one repo's run rows via the ETag-capable REST
+    /// endpoint. A 304 leaves `runs_by_repo[repo]` untouched (free); a 200
+    /// replaces it and stores the new ETag.
+    fn refresh_runs_for_repo(&mut self, repo: &str) {
+        let path = run_list_path(repo, self.cfg.runs_per_repo);
+        let etag = self.etags.get(&path).cloned();
+        match gh_api_conditional(&path, etag.as_deref()) {
+            CondResult::Modified { body, etag } => {
+                self.paid_requests += 1;
+                if let Some(e) = etag {
+                    self.etags.insert(path.clone(), e);
+                }
+                if let Ok(resp) = serde_json::from_slice::<RawRunsResponse>(&body) {
+                    self.runs_by_repo
+                        .insert(repo.to_string(), parse_runs_rest(repo, resp.workflow_runs));
+                }
+            }
+            CondResult::NotModified => {
+                self.free_requests += 1;
+            }
+            CondResult::RateLimited | CondResult::Err => { /* keep existing rows */ }
+        }
+    }
+
+    /// Flatten `runs_by_repo` into `state.runs`, sorted newest-first,
+    /// carrying over any already-fetched job trees so the detail pane
+    /// doesn't flicker between ticks.
+    fn rebuild_runs(&mut self) {
+        let mut prior: HashMap<(String, u64), Vec<JobInfo>> = HashMap::new();
+        for run in &self.state.runs {
+            if !run.jobs.is_empty() {
+                prior.insert((run.repo.clone(), run.run_id), run.jobs.clone());
             }
         }
-        updated_runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        self.state.runs = updated_runs;
+        let mut all: Vec<WorkflowRun> = Vec::new();
+        for runs in self.runs_by_repo.values() {
+            for r in runs {
+                let mut run = r.clone();
+                if let Some(jobs) = prior.get(&(run.repo.clone(), run.run_id)) {
+                    run.jobs = jobs.clone();
+                }
+                all.push(run);
+            }
+        }
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        self.state.runs = all;
+    }
+
+    /// Drop cached runs/ETags/job-fetch records for repos that left the
+    /// active set, so the maps stay bounded. Non-repo ETags (e.g. the
+    /// `/user/repos` discovery ETag) are preserved.
+    fn evict_stale_caches(&mut self) {
+        let active: HashSet<String> = self.repos.iter().map(|r| r.name.clone()).collect();
+        self.runs_by_repo.retain(|repo, _| active.contains(repo));
+        self.last_job_fetch
+            .retain(|(repo, _), _| active.contains(repo));
+        self.etags.retain(|path, _| {
+            if !path.starts_with("/repos/") {
+                return true;
+            }
+            active
+                .iter()
+                .any(|repo| path.starts_with(&format!("/repos/{}/", repo)))
+        });
     }
 
     /// Refresh `state.quota.orgs` (per-org Actions usage for the current
@@ -569,17 +903,121 @@ pub fn gh_auth_status() -> bool {
     gh_cmd(&["auth", "status"]).is_some()
 }
 
-fn gh_repo_list() -> Option<Vec<DiscoveredRepo>> {
-    // `/user/repos` returns every repo the token can see across personal,
-    // collaborator, and org-member affiliations. `gh repo list` (no owner)
-    // only returns the authenticated user's own repos, which silently
-    // hides org-owned repos like `PhishSpot/phishspot-platform`.
-    let bytes = gh_cmd(&[
-        "api",
-        "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=pushed&direction=desc",
-    ])?;
-    let raw: Vec<RawRepo> = serde_json::from_slice(&bytes).ok()?;
-    Some(parse_repos(raw))
+/// `/user/repos` returns every repo the token can see across personal,
+/// collaborator, and org-member affiliations. `gh repo list` (no owner)
+/// only returns the authenticated user's own repos, which silently hides
+/// org-owned repos like `PhishSpot/phishspot-platform`.
+const REPO_LIST_PATH: &str =
+    "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=pushed&direction=desc";
+
+/// Outcome of a conditional (ETag) GET.
+enum CondResult {
+    /// 2xx — fresh body and (usually) a new ETag to remember.
+    Modified { body: Vec<u8>, etag: Option<String> },
+    /// 304 — resource unchanged. Costs **no** quota; reuse cached data.
+    NotModified,
+    /// 403/429 — rate-limited / secondary limit. Not an auth failure.
+    RateLimited,
+    /// Anything else (auth error, 404, network, malformed). Non-fatal.
+    Err,
+}
+
+/// Conditional GET against the GitHub REST API via `gh api -i`.
+///
+/// Passing the last-seen ETag as `If-None-Match` lets GitHub answer `304 Not
+/// Modified` when nothing changed — and a 304 does **not** count against the
+/// REST quota, which is the whole point. `gh` exits non-zero on a 304/403 but
+/// still emits the status line + headers (and any body) with `-i`; depending
+/// on the `gh` version that payload lands on stdout or stderr, so we parse
+/// whichever stream carries the `HTTP/…` status line.
+fn gh_api_conditional(path: &str, etag: Option<&str>) -> CondResult {
+    let inm;
+    let mut args: Vec<&str> = vec!["api", "-i", path];
+    if let Some(tag) = etag {
+        inm = format!("If-None-Match: {}", tag);
+        args.push("-H");
+        args.push(&inm);
+    }
+    let out = match Command::new("gh").args(&args).output() {
+        Ok(o) => o,
+        Err(_) => return CondResult::Err,
+    };
+    if contains_http_status(&out.stdout) {
+        parse_http_response(&out.stdout)
+    } else if contains_http_status(&out.stderr) {
+        parse_http_response(&out.stderr)
+    } else {
+        CondResult::Err
+    }
+}
+
+/// True if `bytes` contains an HTTP status line (`HTTP/…`).
+fn contains_http_status(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .any(|l| l.starts_with("HTTP/"))
+}
+
+/// Parse a `gh api -i` payload (status line + headers + optional body) into a
+/// `CondResult`. The body is split off the raw bytes (not the lossy string)
+/// so non-ASCII JSON round-trips intact.
+fn parse_http_response(bytes: &[u8]) -> CondResult {
+    let text = String::from_utf8_lossy(bytes);
+    let status = text
+        .lines()
+        .find(|l| l.starts_with("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok());
+    let status = match status {
+        Some(s) => s,
+        None => return CondResult::Err,
+    };
+    match status {
+        304 => return CondResult::NotModified,
+        403 | 429 => return CondResult::RateLimited,
+        s if !(200..300).contains(&s) => return CondResult::Err,
+        _ => {}
+    }
+    let etag = text
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|s| !s.is_empty());
+    CondResult::Modified {
+        body: split_body(bytes),
+        etag,
+    }
+}
+
+/// Return the bytes after the first blank line (the HTTP header/body
+/// separator). Handles both CRLF and LF line endings.
+fn split_body(bytes: &[u8]) -> Vec<u8> {
+    if let Some(pos) = find_subslice(bytes, b"\r\n\r\n") {
+        bytes[pos + 4..].to_vec()
+    } else if let Some(pos) = find_subslice(bytes, b"\n\n") {
+        bytes[pos + 2..].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+}
+
+/// `/repos/{owner}/{repo}/actions/runs?per_page=N` — the ETag-capable REST
+/// endpoint we poll instead of `gh run list`.
+fn run_list_path(repo: &str, per_page: u32) -> String {
+    format!("/repos/{}/actions/runs?per_page={}", repo, per_page)
+}
+
+/// `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` — ETag-capable, so an
+/// unchanged in-progress run's job tree re-poll is a free 304.
+fn jobs_path(repo: &str, run_id: u64) -> String {
+    format!("/repos/{}/actions/runs/{}/jobs?per_page=50", repo, run_id)
 }
 
 fn parse_repos(raw: Vec<RawRepo>) -> Vec<DiscoveredRepo> {
@@ -593,20 +1031,32 @@ fn parse_repos(raw: Vec<RawRepo>) -> Vec<DiscoveredRepo> {
         .collect()
 }
 
-fn gh_run_list_for_repo(repo: &str) -> Option<Vec<WorkflowRun>> {
-    let limit = format!("{}", RUNS_PER_REPO);
-    let bytes = gh_cmd(&[
-        "run",
-        "list",
-        "--repo",
-        repo,
-        "--limit",
-        &limit,
-        "--json",
-        "databaseId,number,headBranch,event,status,conclusion,displayTitle,workflowName,createdAt,updatedAt,url,headSha",
-    ])?;
-    let raw: Vec<RawRun> = serde_json::from_slice(&bytes).ok()?;
-    Some(parse_runs(repo, raw))
+/// Map the REST `/actions/runs` payload into our `WorkflowRun` model. The
+/// `gh run list` variant (`parse_runs`) is retained for its fixture test.
+fn parse_runs_rest(repo: &str, raw: Vec<RawRunRest>) -> Vec<WorkflowRun> {
+    raw.into_iter()
+        .map(|r| {
+            let created_at = iso_to_epoch(&r.created_at);
+            let updated_at = iso_to_epoch(&r.updated_at);
+            WorkflowRun {
+                run_id: r.id,
+                run_number: r.run_number,
+                repo: repo.to_string(),
+                workflow_name: pick_workflow_name(&r.name, &r.display_title),
+                branch: r.head_branch,
+                event: r.event,
+                status: RunStatus::parse(&r.status),
+                conclusion: r.conclusion.as_deref().and_then(Conclusion::parse),
+                actor: String::new(),
+                commit_sha: r.head_sha,
+                commit_message: r.display_title,
+                created_at,
+                updated_at,
+                html_url: r.html_url,
+                jobs: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 fn parse_runs(repo: &str, raw: Vec<RawRun>) -> Vec<WorkflowRun> {
@@ -643,17 +1093,10 @@ fn pick_workflow_name(workflow_name: &str, display_title: &str) -> String {
     }
 }
 
-fn gh_run_view_jobs(repo: &str, run_id: u64) -> Option<Vec<JobInfo>> {
-    let id = run_id.to_string();
-    let bytes = gh_cmd(&["run", "view", &id, "--repo", repo, "--json", "jobs"])?;
-    let raw: RawJobsResponse = serde_json::from_slice(&bytes).ok()?;
-    Some(parse_jobs(raw.jobs))
-}
-
 fn parse_jobs(raw: Vec<RawJob>) -> Vec<JobInfo> {
     raw.into_iter()
         .map(|j| JobInfo {
-            id: j.database_id,
+            id: j.id,
             name: j.name,
             status: Some(RunStatus::parse(&j.status)),
             conclusion: j.conclusion.as_deref().and_then(Conclusion::parse),
@@ -849,13 +1292,6 @@ fn iso_to_epoch(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Convenience for sleeping a thread small amount during back-off
-/// (unused for now — kept to keep the import set stable as tests grow).
-#[allow(dead_code)]
-fn _sleep_ms(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
 // --- worker thread ----------------------------------------------------------
 
 /// What the main thread sends to the worker when it wants a tick. Carries
@@ -899,15 +1335,21 @@ impl GhHandle {
 ///
 /// The thread exits cleanly when the main thread drops the handle (the
 /// request channel returns `Err` from `recv`).
-pub fn spawn_worker(scope: RepoScope) -> GhHandle {
+pub fn spawn_worker(scope: RepoScope, cfg: CollectorConfig) -> GhHandle {
     let (tick_tx, tick_rx) = mpsc::channel::<TickRequest>();
     let (state_tx, state_rx) = mpsc::channel::<GhState>();
 
     thread::Builder::new()
         .name("ghtop-collector".into())
         .spawn(move || {
-            let mut collector = GhCollector::new(scope);
-            while let Ok(req) = tick_rx.recv() {
+            let mut collector = GhCollector::new(scope, cfg);
+            while let Ok(mut req) = tick_rx.recv() {
+                // Coalesce the backlog: a burst of navigation ticks collapses
+                // to a single collect() with the freshest selection, so
+                // scrolling can't fan out into a flood of API calls.
+                while let Ok(newer) = tick_rx.try_recv() {
+                    req = newer;
+                }
                 collector.collect(TickScope::Fast, req.selected);
                 if state_tx.send(collector.state().clone()).is_err() {
                     break; // main thread dropped the handle
@@ -1224,7 +1666,7 @@ mod tests {
         // Calling `refresh_jobs_for_active_and_selected` must re-attach
         // the jobs without any network call — we assert by checking that
         // jobs were restored from the cache.
-        let mut c = GhCollector::new(RepoScope::Single("o/r".into()));
+        let mut c = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
         c.jobs_cache.insert(
             ("o/r".into(), 1),
             vec![JobInfo {
@@ -1249,7 +1691,7 @@ mod tests {
             html_url: String::new(),
             jobs: Vec::new(),
         }];
-        c.refresh_jobs_for_active_and_selected(Some(("o/r".into(), 1)));
+        c.refresh_jobs_for_active_and_selected(Some(("o/r".into(), 1)), now_secs());
         assert_eq!(c.state.runs[0].jobs.len(), 1);
         assert_eq!(c.state.runs[0].jobs[0].name, "cached-job");
     }
@@ -1258,7 +1700,7 @@ mod tests {
     fn run_list_recomputes_hot_repos() {
         let raw: Vec<RawRun> = serde_json::from_str(RUN_LIST_FIXTURE).unwrap();
         let runs = parse_runs("o/r", raw);
-        let mut c = GhCollector::new(RepoScope::Single("o/r".into()));
+        let mut c = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
         c.state.runs = runs;
         c.recompute_hot_repos();
         assert!(c.hot_repos.contains("o/r"));
@@ -1271,22 +1713,211 @@ mod tests {
     #[ignore]
     fn gh_live_smoke() {
         assert!(gh_auth_status(), "gh must be authenticated for live smoke");
-        let mut c = GhCollector::new(RepoScope::Auto);
-        let state = c.collect(TickScope::Slow, None);
-        let repo_count = state
-            .runs
-            .iter()
-            .map(|r| r.repo.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
+        // First tick: cold cache, every run-list is a paid 200.
+        c.collect(TickScope::Slow, None);
+        let (paid_after_first, _) = c.request_counts();
+        // Force a second full sweep immediately (bypass the cadence gate)
+        // so unchanged repos answer 304 — those must be free.
+        c.next_runlist = 0;
+        c.next_repos = 0;
+        // Snapshot what we need from the borrowed state before querying the
+        // counters (which take a fresh immutable borrow of the collector).
+        let (repo_count, run_count, core_used, core_limit, org_count) = {
+            let state = c.collect(TickScope::Slow, None);
+            let repos = state
+                .runs
+                .iter()
+                .map(|r| r.repo.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            (
+                repos,
+                state.runs.len(),
+                state.quota.core_used,
+                state.quota.core_limit,
+                state.quota.orgs.len(),
+            )
+        };
+        let (paid_total, free_total) = c.request_counts();
+        let paid_second = paid_total - paid_after_first;
         eprintln!(
-            "smoke: {} repos, {} runs, core {}/{}, orgs {}",
-            repo_count,
-            state.runs.len(),
-            state.quota.core_used,
-            state.quota.core_limit,
-            state.quota.orgs.len(),
+            "smoke: {} repos, {} runs, core {}/{}, orgs {} | paid 1st={} paid 2nd={} free={}",
+            repo_count, run_count, core_used, core_limit, org_count, paid_after_first, paid_second,
+            free_total,
         );
-        assert!(state.quota.core_limit > 0, "rate limit should populate");
+        assert!(core_limit > 0, "rate limit should populate");
+        // The ETag layer should turn the second sweep mostly free: it must
+        // make strictly fewer paid requests than the cold first sweep.
+        assert!(
+            paid_second < paid_after_first,
+            "second sweep ({paid_second} paid) should be cheaper than the first ({paid_after_first} paid) thanks to 304s",
+        );
+    }
+
+    // --- conditional-request (ETag) layer ---------------------------------
+
+    const RUNS_REST_FIXTURE: &str = r#"{
+        "total_count": 2,
+        "workflow_runs": [
+            {"id": 25844407330, "name": "CI", "display_title": "fix: cwd lookup (#121)",
+             "run_number": 352, "event": "push", "status": "completed",
+             "conclusion": "success", "head_branch": "main", "head_sha": "d28dc30",
+             "created_at": "2026-05-14T05:54:39Z", "updated_at": "2026-05-14T05:55:09Z",
+             "html_url": "https://github.com/o/r/actions/runs/25844407330",
+             "url": "https://api.github.com/repos/o/r/actions/runs/25844407330"},
+            {"id": 25844407331, "name": "CI", "display_title": "WIP",
+             "run_number": 353, "event": "pull_request", "status": "in_progress",
+             "conclusion": null, "head_branch": "feat/x", "head_sha": "abc",
+             "created_at": "2026-05-14T06:00:00Z", "updated_at": "2026-05-14T06:00:30Z",
+             "html_url": "https://github.com/o/r/actions/runs/25844407331",
+             "url": "https://api.github.com/repos/o/r/actions/runs/25844407331"}
+        ]
+    }"#;
+
+    #[test]
+    fn parse_runs_rest_maps_actions_runs_payload() {
+        let resp: RawRunsResponse = serde_json::from_str(RUNS_REST_FIXTURE).unwrap();
+        let runs = parse_runs_rest("o/r", resp.workflow_runs);
+        assert_eq!(runs.len(), 2);
+
+        let done = &runs[0];
+        assert_eq!(done.run_id, 25844407330);
+        assert_eq!(done.run_number, 352);
+        assert_eq!(done.repo, "o/r");
+        assert_eq!(done.workflow_name, "CI");
+        assert_eq!(done.branch, "main");
+        assert_eq!(done.commit_sha, "d28dc30");
+        // Uses the human html_url, not the API url.
+        assert_eq!(
+            done.html_url,
+            "https://github.com/o/r/actions/runs/25844407330"
+        );
+        assert_eq!(done.status, RunStatus::Completed);
+        assert_eq!(done.conclusion, Some(Conclusion::Success));
+        assert!(done.created_at > 0);
+
+        let live = &runs[1];
+        assert_eq!(live.status, RunStatus::InProgress);
+        assert!(live.conclusion.is_none());
+    }
+
+    #[test]
+    fn parse_http_response_200_extracts_etag_and_body() {
+        let raw = b"HTTP/2.0 200 OK\r\nETag: W/\"abc123\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        match parse_http_response(raw) {
+            CondResult::Modified { body, etag } => {
+                assert_eq!(etag.as_deref(), Some("W/\"abc123\""));
+                assert_eq!(body, b"{\"ok\":true}");
+            }
+            _ => panic!("expected Modified"),
+        }
+    }
+
+    #[test]
+    fn parse_http_response_304_is_not_modified() {
+        let raw = b"HTTP/2.0 304 Not Modified\r\nETag: W/\"abc123\"\r\n\r\n";
+        assert!(matches!(parse_http_response(raw), CondResult::NotModified));
+    }
+
+    #[test]
+    fn parse_http_response_403_is_rate_limited() {
+        let raw = b"HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n";
+        assert!(matches!(parse_http_response(raw), CondResult::RateLimited));
+    }
+
+    #[test]
+    fn parse_http_response_handles_lf_only_and_garbage() {
+        // Bare LF separators (some environments) still split header/body.
+        let raw = b"HTTP/1.1 200 OK\nETag: \"xyz\"\n\n[]";
+        match parse_http_response(raw) {
+            CondResult::Modified { body, etag } => {
+                assert_eq!(etag.as_deref(), Some("\"xyz\""));
+                assert_eq!(body, b"[]");
+            }
+            _ => panic!("expected Modified"),
+        }
+        // No status line at all → Err, never a false Modified.
+        assert!(matches!(parse_http_response(b"junk"), CondResult::Err));
+    }
+
+    #[test]
+    fn pressure_thresholds() {
+        let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
+        c.state.quota.core_limit = 5000;
+        // Unknown (limit 0) never throttles.
+        let mut zero = c.state.quota.clone();
+        zero.core_limit = 0;
+        c.state.quota = zero;
+        assert_eq!(c.pressure(), Pressure::Normal);
+
+        c.state.quota.core_limit = 5000;
+        c.state.quota.core_used = 0; // 100% remaining
+        assert_eq!(c.pressure(), Pressure::Normal);
+        c.state.quota.core_used = 4_100; // 18% remaining → Conserve (<20%)
+        assert_eq!(c.pressure(), Pressure::Conserve);
+        c.state.quota.core_used = 4_800; // 4% remaining → Critical (<5%)
+        assert_eq!(c.pressure(), Pressure::Critical);
+        c.state.quota.core_used = 5_000; // 0 remaining → Exhausted
+        assert_eq!(c.pressure(), Pressure::Exhausted);
+    }
+
+    #[test]
+    fn backoff_pauses_on_exhaustion_and_resumes_after_reset() {
+        let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
+        let now = 1_000_000u64;
+        // Exhausted with a reset 100s out → paused until at least the reset.
+        c.state.quota.core_limit = 5000;
+        c.state.quota.core_used = 5000;
+        c.state.quota.core_resets_at = now + 100;
+        c.update_backoff(now);
+        assert!(c.state.paused_until >= now + 100, "should pause until reset");
+
+        // Quota recovers and the pause window elapses → clear + re-arm.
+        c.state.quota.core_used = 10;
+        c.next_runlist = 999;
+        c.next_repos = 999;
+        let later = c.state.paused_until + 1;
+        c.update_backoff(later);
+        assert_eq!(c.state.paused_until, 0, "pause should clear");
+        assert_eq!(c.next_runlist, 0, "resume should re-arm run-list");
+        assert_eq!(c.next_repos, 0, "resume should re-arm discovery");
+    }
+
+    #[test]
+    fn evict_stale_caches_drops_inactive_repos_only() {
+        let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
+        c.repos = vec![DiscoveredRepo {
+            name: "a/keep".into(),
+            default_branch: "main".into(),
+            pushed_at: 1,
+        }];
+        c.runs_by_repo.insert("a/keep".into(), Vec::new());
+        c.runs_by_repo.insert("a/gone".into(), Vec::new());
+        c.last_job_fetch.insert(("a/keep".into(), 1), 0);
+        c.last_job_fetch.insert(("a/gone".into(), 2), 0);
+        c.etags
+            .insert(run_list_path("a/keep", 5), "etag-keep".into());
+        c.etags
+            .insert(run_list_path("a/gone", 5), "etag-gone".into());
+        c.etags.insert(REPO_LIST_PATH.into(), "etag-repos".into());
+
+        c.evict_stale_caches();
+
+        assert!(c.runs_by_repo.contains_key("a/keep"));
+        assert!(!c.runs_by_repo.contains_key("a/gone"));
+        assert!(c.last_job_fetch.contains_key(&("a/keep".to_string(), 1)));
+        assert!(!c.last_job_fetch.contains_key(&("a/gone".to_string(), 2)));
+        assert!(c.etags.contains_key(&run_list_path("a/keep", 5)));
+        assert!(!c.etags.contains_key(&run_list_path("a/gone", 5)));
+        // The non-repo discovery ETag must survive eviction.
+        assert!(c.etags.contains_key(REPO_LIST_PATH));
+    }
+
+    #[test]
+    fn split_body_handles_crlf_and_lf() {
+        assert_eq!(split_body(b"h\r\n\r\nbody"), b"body");
+        assert_eq!(split_body(b"h\n\nbody"), b"body");
+        assert_eq!(split_body(b"no separator"), b"");
     }
 }
