@@ -27,6 +27,10 @@ pub struct App {
     pub tick_pending: bool,
     /// Index into `gh_state.runs`. Clamped each `drain_state`.
     pub selected_run: usize,
+    /// Scroll position of the runs table. Kept across frames so the
+    /// selected row stays visible when the list is taller than the panel.
+    /// `RefCell` because rendering only holds `&App`.
+    pub runs_table_state: std::cell::RefCell<ratatui::widgets::TableState>,
 
     /// Transient status message shown in the footer (auto-clears after 3s).
     pub status_msg: Option<(String, Instant)>,
@@ -64,6 +68,7 @@ impl App {
             gh_handle,
             tick_pending: false,
             selected_run: 0,
+            runs_table_state: std::cell::RefCell::new(ratatui::widgets::TableState::default()),
             status_msg: None,
             show_quota: panels.quota,
             show_runs: panels.runs,
@@ -90,7 +95,7 @@ impl App {
             .gh_state
             .runs
             .get(self.selected_run)
-            .map(|r| (r.repo.clone(), r.run_id));
+            .map(|r| (r.account.clone(), r.repo.clone(), r.run_id));
         if handle.request_tick(selected) {
             self.tick_pending = true;
         }

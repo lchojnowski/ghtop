@@ -41,7 +41,7 @@ pub(crate) fn draw_runs_panel_active(
     }
 
     let runs = &app.gh_state.runs;
-    let auth_failed = app.gh_state.auth_failed;
+    let auth_failed = &app.gh_state.auth_failed;
     let loading = app.gh_state.last_refresh_at == 0;
 
     let detail_reserve: u16 = if inner.height <= 10 {
@@ -74,9 +74,12 @@ pub(crate) fn draw_runs_panel_active(
         );
     }
 
-    if auth_failed {
+    if !auth_failed.is_empty() {
         let banner = Paragraph::new(Span::styled(
-            "gh auth failed — run `gh auth login`",
+            format!(
+                "auth failed: {} — run gh auth login / check config tokens",
+                auth_failed.join(", ")
+            ),
             Style::default().fg(theme.status_fg),
         ));
         f.render_widget(banner.clone(), chunks[0]);
@@ -102,78 +105,111 @@ pub(crate) fn draw_runs_panel_active(
 
 fn draw_table(f: &mut Frame, app: &App, area: Rect, theme: &Theme, runs: &[WorkflowRun]) {
     let w = area.width;
-    let show_event = w >= 80;
-    let show_branch = w >= 70;
-    let show_duration = w >= 90;
+    let cols = TableColumns {
+        event: w >= 80,
+        branch: w >= 70,
+        duration: w >= 90,
+        // Account badge column — only when the merged view mixes accounts.
+        account_w: account_column_width(runs),
+    };
 
     let mut header_cells: Vec<Cell> = vec![
         Cell::from(" "),
         Cell::from(Span::styled("S", header_style(theme))),
-        Cell::from(Span::styled("REPO", header_style(theme))),
-        Cell::from(Span::styled("WORKFLOW", header_style(theme))),
     ];
-    if show_branch {
+    if cols.account_w > 0 {
+        header_cells.push(Cell::from(Span::styled("ACCOUNT", header_style(theme))));
+    }
+    header_cells.push(Cell::from(Span::styled("REPO", header_style(theme))));
+    header_cells.push(Cell::from(Span::styled("WORKFLOW", header_style(theme))));
+    if cols.branch {
         header_cells.push(Cell::from(Span::styled("BRANCH", header_style(theme))));
     }
-    if show_event {
+    if cols.event {
         header_cells.push(Cell::from(Span::styled("EVENT", header_style(theme))));
     }
     header_cells.push(Cell::from(Span::styled("AGE", header_style(theme))));
-    if show_duration {
+    if cols.duration {
         header_cells.push(Cell::from(Span::styled("DUR", header_style(theme))));
     }
 
     let mut rows: Vec<Row> = Vec::with_capacity(runs.len() * 2);
     let selected = app.selected_run.min(runs.len().saturating_sub(1));
     let now = now_secs();
+    // Row index of the selected run inside `rows` (job rows shift it).
+    let mut selected_row = 0;
 
     for (i, run) in runs.iter().enumerate() {
         let is_selected = i == selected;
-        rows.push(build_run_row(
-            run,
-            is_selected,
-            now,
-            theme,
-            show_branch,
-            show_event,
-            show_duration,
-        ));
+        if is_selected {
+            selected_row = rows.len();
+        }
+        rows.push(build_run_row(run, is_selected, now, theme, &cols));
 
         if !should_expand(run, is_selected) {
             continue;
         }
         for (j_idx, job) in run.jobs.iter().enumerate() {
             let last_job = j_idx + 1 == run.jobs.len();
-            rows.push(build_job_row(
-                job,
-                last_job,
-                theme,
-                show_branch,
-                show_event,
-                show_duration,
-            ));
+            rows.push(build_job_row(job, last_job, theme, &cols));
         }
     }
 
     let mut widths: Vec<Constraint> = vec![
-        Constraint::Length(1),  // marker
-        Constraint::Length(1),  // status
-        Constraint::Length(24), // repo
-        Constraint::Min(10),    // workflow / tree label
+        Constraint::Length(1), // marker
+        Constraint::Length(1), // status
     ];
-    if show_branch {
+    if cols.account_w > 0 {
+        widths.push(Constraint::Length(cols.account_w as u16)); // account badge
+    }
+    widths.push(Constraint::Length(24)); // repo
+    widths.push(Constraint::Min(10)); // workflow / tree label
+    if cols.branch {
         widths.push(Constraint::Length(16));
     }
-    if show_event {
+    if cols.event {
         widths.push(Constraint::Length(10));
     }
     widths.push(Constraint::Length(8)); // age
-    if show_duration {
+    if cols.duration {
         widths.push(Constraint::Length(6));
     }
 
     let table = Table::new(rows, widths).header(Row::new(header_cells));
-    f.render_widget(table, area);
+    // Stateful render: ratatui scrolls the body so the selected row stays
+    // visible when the list is taller than the panel.
+    let mut state = app.runs_table_state.borrow_mut();
+    state.select(Some(selected_row));
+    f.render_stateful_widget(table, area, &mut state);
+}
+
+/// Which optional columns the runs table shows, derived from the panel
+/// width and the account mix.
+struct TableColumns {
+    account_w: usize,
+    branch: bool,
+    event: bool,
+    duration: bool,
+}
+
+/// Width of the ACCOUNT badge column, or 0 when every visible run comes
+/// from the same account — single-account users keep the legacy layout
+/// byte-identical.
+fn account_column_width(runs: &[WorkflowRun]) -> usize {
+    const MAX_ACCOUNT_WIDTH: usize = 12;
+    let mut accounts: Vec<&str> = runs.iter().map(|r| r.account.as_str()).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    if accounts.len() < 2 {
+        return 0;
+    }
+    accounts
+        .iter()
+        .map(|a| a.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("ACCOUNT".len())
+        .min(MAX_ACCOUNT_WIDTH)
 }
 
 fn build_run_row<'a>(
@@ -181,9 +217,7 @@ fn build_run_row<'a>(
     is_selected: bool,
     now: u64,
     theme: &Theme,
-    show_branch: bool,
-    show_event: bool,
-    show_duration: bool,
+    cols: &TableColumns,
 ) -> Row<'a> {
     let marker = if is_selected { "►" } else { " " };
     let (icon, icon_color) = status_glyph_for(run.status, run.conclusion, theme);
@@ -213,17 +247,20 @@ fn build_run_row<'a>(
     let mut cells: Vec<Cell> = vec![
         Cell::from(Span::styled(marker, Style::default().fg(theme.hi_fg))),
         Cell::from(Span::styled(icon, Style::default().fg(icon_color))),
-        Cell::from(truncate_str(&run.repo, 24)),
-        Cell::from(truncate_str(&run.workflow_name, 24)),
     ];
-    if show_branch {
+    if cols.account_w > 0 {
+        cells.push(Cell::from(truncate_str(&run.account, cols.account_w)));
+    }
+    cells.push(Cell::from(truncate_str(&run.repo, 24)));
+    cells.push(Cell::from(truncate_str(&run.workflow_name, 24)));
+    if cols.branch {
         cells.push(Cell::from(truncate_str(&run.branch, 16)));
     }
-    if show_event {
+    if cols.event {
         cells.push(Cell::from(truncate_str(&run.event, 10)));
     }
     cells.push(Cell::from(fmt_age(age)));
-    if show_duration {
+    if cols.duration {
         cells.push(Cell::from(fmt_duration_short(dur)));
     }
 
@@ -234,9 +271,7 @@ fn build_job_row<'a>(
     job: &'a JobInfo,
     last: bool,
     theme: &Theme,
-    show_branch: bool,
-    show_event: bool,
-    show_duration: bool,
+    cols: &TableColumns,
 ) -> Row<'a> {
     let connector = if last { "└─" } else { "├─" };
     let (glyph, color) = status_glyph_for(job.status.unwrap_or(RunStatus::Queued), job.conclusion, theme);
@@ -244,20 +279,23 @@ fn build_job_row<'a>(
     let mut cells: Vec<Cell> = vec![
         Cell::from(" "),
         Cell::from(Span::styled(glyph, Style::default().fg(color))),
-        Cell::from(""), // no repo on child rows
-        Cell::from(Span::styled(
-            label,
-            Style::default().fg(theme.main_fg),
-        )),
     ];
-    if show_branch {
+    if cols.account_w > 0 {
+        cells.push(Cell::from("")); // no account badge on child rows
+    }
+    cells.push(Cell::from("")); // no repo on child rows
+    cells.push(Cell::from(Span::styled(
+        label,
+        Style::default().fg(theme.main_fg),
+    )));
+    if cols.branch {
         cells.push(Cell::from(""));
     }
-    if show_event {
+    if cols.event {
         cells.push(Cell::from(""));
     }
     cells.push(Cell::from(""));
-    if show_duration {
+    if cols.duration {
         cells.push(Cell::from(job_duration_text(job)));
     }
     Row::new(cells).style(Style::default().fg(theme.graph_text))
@@ -347,7 +385,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, theme: &Theme, runs: &[Work
     if after_header > 1 {
         lines.push(Line::raw(""));
         let budget = after_header - 1;
-        let detail = collect_annotations(run, budget, inner_w);
+        let detail = collect_annotations(run, budget, inner_w, theme);
         let loading_style = Style::default()
             .fg(theme.hi_fg)
             .add_modifier(Modifier::BOLD);
@@ -361,7 +399,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, theme: &Theme, runs: &[Work
                 loading_style,
             )));
         } else {
-            lines.extend(collect_failures(run, budget, inner_w));
+            lines.extend(collect_failures(run, budget, inner_w, theme));
         }
     }
 
@@ -398,11 +436,12 @@ fn has_pending_annotation_fetch(run: &WorkflowRun) -> bool {
 
 /// Render annotations across all failed jobs as `<job>: <path>#L<line>`
 /// + `<message>` pairs. Returns empty when no failed job has any
-/// annotations attached yet (caller falls back to the step list).
+///   annotations attached yet (caller falls back to the step list).
 fn collect_annotations(
     run: &WorkflowRun,
     max_lines: usize,
     max_width: usize,
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     if max_lines == 0 {
@@ -416,7 +455,7 @@ fn collect_annotations(
             if out.len() + 2 > max_lines {
                 break;
             }
-            out.push(annotation_location_line(&job.name, ann, max_width));
+            out.push(annotation_location_line(&job.name, ann, max_width, theme));
             out.push(annotation_message_line(ann, max_width));
         }
         if out.len() >= max_lines {
@@ -426,11 +465,17 @@ fn collect_annotations(
     out
 }
 
-fn annotation_location_line(job_name: &str, ann: &Annotation, max_width: usize) -> Line<'static> {
+fn annotation_location_line(
+    job_name: &str,
+    ann: &Annotation,
+    max_width: usize,
+    theme: &Theme,
+) -> Line<'static> {
     // Generic annotations (e.g. "Process completed with exit code 1.")
-    // are pinned to the workflow file under `.github/`; GitHub's own UI
-    // hides the path for these and just shows the job name. Mirror that
-    // so the panel doesn't read like noise.
+    // are pinned to the workflow file under `.github/` (or `.forgejo/` /
+    // `.gitea/` on Forgejo); GitHub's own UI hides the path for these and
+    // just shows the job name. Mirror that so the panel doesn't read like
+    // noise.
     let combined = if is_generic_annotation_path(&ann.path) {
         job_name.to_string()
     } else {
@@ -444,12 +489,17 @@ fn annotation_location_line(job_name: &str, ann: &Annotation, max_width: usize) 
     let trimmed = truncate_str(&combined, max_width);
     Line::from(vec![Span::styled(
         trimmed,
-        annotation_level_style(&ann.level),
+        annotation_level_style(&ann.level, theme),
     )])
 }
 
 fn is_generic_annotation_path(path: &str) -> bool {
-    path.is_empty() || path == ".github" || path.starts_with(".github/")
+    if path.is_empty() {
+        return true;
+    }
+    [".github", ".forgejo", ".gitea"]
+        .iter()
+        .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
 }
 
 fn annotation_message_line(ann: &Annotation, max_width: usize) -> Line<'static> {
@@ -464,19 +514,24 @@ fn annotation_message_line(ann: &Annotation, max_width: usize) -> Line<'static> 
     Line::from(vec![Span::raw(trimmed)])
 }
 
-fn annotation_level_style(level: &str) -> Style {
+fn annotation_level_style(level: &str, theme: &Theme) -> Style {
     let color = match level {
-        "failure" => Color::Red,
-        "warning" => Color::Yellow,
+        "warning" => theme.warning_fg,
         "notice" => Color::Blue,
-        _ => Color::Red,
+        // "failure" and anything unexpected fall back to the error color.
+        _ => theme.status_fg,
     };
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
 /// Fallback when annotations haven't been (or can't be) fetched: emit
 /// `✗ job-name` per failed job + indented `└─ step-name` per failed step.
-fn collect_failures(run: &WorkflowRun, max_lines: usize, max_width: usize) -> Vec<Line<'static>> {
+fn collect_failures(
+    run: &WorkflowRun,
+    max_lines: usize,
+    max_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     if max_lines == 0 {
         return out;
@@ -507,7 +562,7 @@ fn collect_failures(run: &WorkflowRun, max_lines: usize, max_width: usize) -> Ve
         }
         let head = truncate_str(&job.name, max_width.saturating_sub(2));
         out.push(Line::from(vec![
-            Span::styled("✗ ", Style::default().fg(Color::Red)),
+            Span::styled("✗ ", Style::default().fg(theme.status_fg)),
             Span::styled(head, Style::default().add_modifier(Modifier::BOLD)),
         ]));
         for step in failed_steps {
@@ -517,7 +572,7 @@ fn collect_failures(run: &WorkflowRun, max_lines: usize, max_width: usize) -> Ve
             let s = truncate_str(step, max_width.saturating_sub(6));
             out.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled("└─ ", Style::default().fg(Color::Red)),
+                Span::styled("└─ ", Style::default().fg(theme.status_fg)),
                 Span::raw(s),
             ]));
         }
@@ -542,9 +597,9 @@ fn status_glyph_for(
         RunStatus::Queued => ("⏸", theme.inactive_fg),
         RunStatus::InProgress => ("●", theme.hi_fg),
         RunStatus::Completed => match conclusion {
-            Some(Conclusion::Success) => ("✓", Color::Green),
-            Some(Conclusion::Failure) | Some(Conclusion::StartupFailure) => ("✗", Color::Red),
-            Some(Conclusion::TimedOut) => ("⏱", Color::Red),
+            Some(Conclusion::Success) => ("✓", theme.proc_misc),
+            Some(Conclusion::Failure) | Some(Conclusion::StartupFailure) => ("✗", theme.status_fg),
+            Some(Conclusion::TimedOut) => ("⏱", theme.status_fg),
             Some(Conclusion::Cancelled) => ("⊘", theme.inactive_fg),
             Some(Conclusion::Skipped) => ("⤼", theme.inactive_fg),
             Some(Conclusion::ActionRequired) => ("!", theme.status_fg),
@@ -579,6 +634,7 @@ mod tests {
         WorkflowRun {
             run_id: 1,
             run_number: 42,
+            account: "github".into(),
             repo: "owner/repo".into(),
             workflow_name: "CI".into(),
             branch: "main".into(),
@@ -601,7 +657,7 @@ mod tests {
         let theme = crate::theme::Theme::default();
         let (glyph, color) = status_glyph_for(run.status, run.conclusion, &theme);
         assert_eq!(glyph, "✗");
-        assert_eq!(color, Color::Red);
+        assert_eq!(color, theme.status_fg);
     }
 
     #[test]
@@ -630,7 +686,7 @@ mod tests {
             conclusion: Some(Conclusion::Success),
             ..Default::default()
         }];
-        assert!(collect_failures(&run, 10, 80).is_empty());
+        assert!(collect_failures(&run, 10, 80, &Theme::default()).is_empty());
     }
 
     #[test]
@@ -657,7 +713,7 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let lines = collect_failures(&run, 10, 80);
+        let lines = collect_failures(&run, 10, 80, &Theme::default());
         // Expect: one line for the job, one indented line for the failed step.
         let rendered: Vec<String> = lines
             .iter()
@@ -688,7 +744,7 @@ mod tests {
             }],
             ..Default::default()
         }];
-        let lines = collect_annotations(&run, 10, 120);
+        let lines = collect_annotations(&run, 10, 120, &Theme::default());
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>())
@@ -721,7 +777,7 @@ mod tests {
             }],
             ..Default::default()
         }];
-        let lines = collect_annotations(&run, 4, 120);
+        let lines = collect_annotations(&run, 4, 120, &Theme::default());
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>())
@@ -743,7 +799,7 @@ mod tests {
             annotations: Vec::new(),
             ..Default::default()
         }];
-        assert!(collect_annotations(&run, 10, 80).is_empty());
+        assert!(collect_annotations(&run, 10, 80, &Theme::default()).is_empty());
     }
 
     #[test]
@@ -765,6 +821,105 @@ mod tests {
             steps,
             ..Default::default()
         }];
-        assert_eq!(collect_failures(&run, 3, 80).len(), 3);
+        assert_eq!(collect_failures(&run, 3, 80, &Theme::default()).len(), 3);
+    }
+
+    /// Render the runs panel into a TestBackend and return the visible text.
+    fn render_panel(width: u16, height: u16, runs: Vec<WorkflowRun>) -> String {
+        use crate::config::PanelVisibility;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = App::new_with_config(
+            Theme::default(),
+            PanelVisibility::default(),
+            None,
+            std::collections::HashMap::new(),
+        );
+        app.gh_state.runs = runs;
+        app.gh_state.last_refresh_at = 1;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_runs_panel(f, &app, f.area(), &app.theme))
+            .unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    #[test]
+    fn account_column_hidden_for_single_account() {
+        // All runs share one account → legacy layout, no badge column.
+        let runs = vec![
+            sample_run(RunStatus::InProgress, None),
+            sample_run(RunStatus::Completed, Some(Conclusion::Success)),
+        ];
+        let text = render_panel(120, 20, runs);
+        assert!(
+            !text.contains("ACCOUNT"),
+            "badge column must be hidden for one account\n{text}"
+        );
+        // Header keeps the legacy column order: S then REPO.
+        assert!(text.contains("S REPO"), "legacy header layout\n{text}");
+    }
+
+    #[test]
+    fn account_column_shown_for_multiple_accounts() {
+        let mut other = sample_run(RunStatus::Completed, Some(Conclusion::Success));
+        other.account = "codeberg".into();
+        let runs = vec![sample_run(RunStatus::InProgress, None), other];
+        let text = render_panel(120, 20, runs);
+        assert!(text.contains("ACCOUNT"), "badge column expected\n{text}");
+        assert!(text.contains("github"), "github badge missing\n{text}");
+        assert!(text.contains("codeberg"), "codeberg badge missing\n{text}");
+    }
+
+    #[test]
+    fn account_width_caps_at_12_and_hides_for_one() {
+        let mut a = sample_run(RunStatus::Completed, Some(Conclusion::Success));
+        a.account = "a-very-long-account-name".into();
+        let runs = vec![sample_run(RunStatus::InProgress, None), a];
+        assert_eq!(account_column_width(&runs), 12);
+        let runs = vec![sample_run(RunStatus::InProgress, None)];
+        assert_eq!(account_column_width(&runs), 0);
+    }
+
+    #[test]
+    fn collect_annotations_hides_path_for_forgejo_dirs() {
+        use crate::model::workflow::{Annotation, JobInfo};
+        for path in [
+            ".forgejo",
+            ".forgejo/workflows/ci.yaml",
+            ".gitea",
+            ".gitea/workflows/ci.yaml",
+        ] {
+            let mut run = sample_run(RunStatus::Completed, Some(Conclusion::Failure));
+            run.jobs = vec![JobInfo {
+                id: 7,
+                name: "scan".into(),
+                conclusion: Some(Conclusion::Failure),
+                annotations: vec![Annotation {
+                    level: "failure".into(),
+                    path: path.into(),
+                    start_line: 1,
+                    title: String::new(),
+                    message: "Process completed with exit code 1.".into(),
+                }],
+                ..Default::default()
+            }];
+            let lines = collect_annotations(&run, 4, 120, &Theme::default());
+            let rendered: Vec<String> = lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>())
+                .collect();
+            assert_eq!(
+                rendered,
+                vec![
+                    "scan".to_string(),
+                    "Process completed with exit code 1.".to_string(),
+                ],
+                "path {path} must be treated as generic"
+            );
+        }
+        // A real source path must still be shown.
+        assert!(!is_generic_annotation_path("src/main.rs"));
     }
 }

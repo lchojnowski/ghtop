@@ -13,6 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Provider family an account belongs to. Lives in the model (not the
+/// collector) so `AccountQuota` can carry it without a model → collector
+/// dependency; `collector::profile` re-exports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProviderKind {
+    #[default]
+    GitHub,
+    Forgejo,
+}
+
 /// Top-level status of a workflow run, mirroring GitHub's `status` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -199,6 +209,8 @@ pub struct Annotation {
 pub struct WorkflowRun {
     pub run_id: u64,
     pub run_number: u64,
+    /// Account profile name this run was collected from ("" when unknown).
+    pub account: String,
     /// `"owner/name"` — used as primary repo key everywhere.
     pub repo: String,
     pub workflow_name: String,
@@ -272,6 +284,17 @@ impl ApiQuota {
             (self.core_used as f64 / self.core_limit as f64) * 100.0
         }
     }
+}
+
+/// One account's quota snapshot inside the merged `GhState`. `kind` lets
+/// the UI degrade gracefully for providers without a rate-limit endpoint
+/// (Forgejo renders `—`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountQuota {
+    /// Account profile name (matches `WorkflowRun.account`).
+    pub account: String,
+    pub kind: ProviderKind,
+    pub quota: ApiQuota,
 }
 
 /// Per-organization Actions billing usage.

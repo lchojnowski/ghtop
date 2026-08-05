@@ -1,10 +1,10 @@
-//! GitHub Actions collector — shells out to the `gh` CLI.
+//! GitHub Actions collector — shells out to the `gh` CLI (or, for Forgejo
+//! accounts, talks HTTPS directly — see `collector::transport`).
 //!
-//! All JSON exchanged with `gh` is parsed via private `Raw*` Deserialize
+//! All JSON exchanged with the API is parsed via private `Raw*` Deserialize
 //! structs, then converted into the public `model::workflow` types so the
-//! UI never sees raw `gh` shapes. Failures are non-fatal: any `gh`
-//! invocation that errors leaves the previous state in place and bumps
-//! `auth_failed`.
+//! UI never sees raw API shapes. Failures are non-fatal: any invocation
+//! that errors leaves the previous state in place and bumps `auth_failed`.
 //!
 //! Tick budget:
 //! - Slow tick (every 5th call ≈ 10 s): refresh repo list, all repos'
@@ -17,7 +17,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,14 +24,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
 
+use super::profile::{Profile, ProviderKind};
+use super::transport::{CondResult, Transport};
 use crate::model::workflow::{
-    ApiQuota, Conclusion, JobInfo, OrgBilling, RunStatus, StepInfo, WorkflowRun,
+    AccountQuota, ApiQuota, Conclusion, JobInfo, OrgBilling, RunStatus, StepInfo, WorkflowRun,
 };
 
 // --- Public types -----------------------------------------------------------
 
-/// Output of a single collector tick. The UI layer reads from this struct,
-/// so adding a new metric means adding a field here and rendering it.
+/// Output of a single collector tick (or, for the worker, the merge of
+/// every account's tick). The UI layer reads from this struct, so adding
+/// a new metric means adding a field here and rendering it.
 ///
 /// `Clone` is required because the worker thread sends a snapshot of the
 /// state back to the main thread on every tick. All fields are owned
@@ -40,9 +42,11 @@ use crate::model::workflow::{
 #[derive(Debug, Default, Clone)]
 pub struct GhState {
     pub runs: Vec<WorkflowRun>,
-    pub quota: ApiQuota,
-    /// Set to true when `gh auth status` last failed. The UI shows a banner.
-    pub auth_failed: bool,
+    /// One entry per account. A single collector's own snapshot always
+    /// carries exactly one; the worker concatenates across accounts.
+    pub quotas: Vec<AccountQuota>,
+    /// Names of accounts whose auth last failed. The UI shows a banner.
+    pub auth_failed: Vec<String>,
     /// Epoch seconds of the last successful run-list refresh; 0 means
     /// "no data yet" (used to draw "loading…" instead of "no runs").
     pub last_refresh_at: u64,
@@ -73,10 +77,16 @@ pub enum RepoScope {
 
 #[derive(Debug, Deserialize)]
 struct RawRepo {
-    #[serde(rename = "full_name")]
+    // `#[serde(default)]` everywhere: Forgejo `/user/repos` items lack some
+    // of the GitHub fields, and missing data must not kill discovery.
+    #[serde(rename = "full_name", default)]
     name_with_owner: String,
     #[serde(rename = "pushed_at", default)]
     pushed_at: Option<String>,
+    // Forgejo `/user/repos` items have no `pushed_at` at all — only
+    // `created_at`/`updated_at`. Used as the staleness fallback.
+    #[serde(rename = "updated_at", default)]
+    updated_at: Option<String>,
     #[serde(default)]
     archived: bool,
     #[serde(default)]
@@ -149,6 +159,50 @@ struct RawRunRest {
     html_url: String,
     #[serde(default)]
     head_sha: String,
+}
+
+/// Shape of Forgejo/Gitea `GET /api/v1/repos/{owner}/{repo}/actions/runs`.
+/// The envelope matches GitHub (`workflow_runs` + `total_count`) but the
+/// run objects are Gitea-shaped, so they need their own parser.
+#[derive(Debug, Deserialize)]
+struct RawRunsResponseForgejo {
+    #[serde(default)]
+    workflow_runs: Vec<RawRunForgejo>,
+}
+
+/// One run from the Forgejo/Gitea actions API. Field names verified against
+/// a live Forgejo instance: no `run_number`/`head_branch`/`conclusion` —
+/// the equivalents are `index_in_repo`/`prettyref` and a combined `status`
+/// string in Gitea vocabulary (see `gitea_status`).
+#[derive(Debug, Deserialize)]
+struct RawRunForgejo {
+    #[serde(default)]
+    id: u64,
+    /// Run counter within the repo (GitHub's `run_number`).
+    #[serde(default)]
+    index_in_repo: u64,
+    /// Workflow file name, e.g. "ports.yml" — there is no display name.
+    #[serde(default)]
+    workflow_id: String,
+    /// Branch/tag the run fired on.
+    #[serde(default)]
+    prettyref: String,
+    #[serde(default)]
+    event: String,
+    /// Gitea status vocabulary — see `gitea_status`.
+    #[serde(default)]
+    status: String,
+    /// Commit message subject (GitHub's `display_title`).
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    commit_sha: String,
+    #[serde(default)]
+    created: String,
+    #[serde(default)]
+    updated: String,
+    #[serde(default)]
+    html_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +282,20 @@ struct RawStep {
     conclusion: Option<String>,
 }
 
+/// One job from Forgejo/Gitea `GET /api/v1/repos/{o}/{r}/actions/runs/{id}/jobs`.
+/// The endpoint returns a **bare JSON array** (no `{jobs:[]}` envelope) and
+/// the objects carry no timestamps, no conclusion, and no steps — just
+/// id/name plus a Gitea-vocabulary `status`.
+#[derive(Debug, Deserialize)]
+struct RawJobForgejo {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+}
+
 // --- Collector --------------------------------------------------------------
 
 /// Internal record kept per discovered repo; carries the pushedAt hint so
@@ -299,26 +367,34 @@ enum Pressure {
     Exhausted,
 }
 
-/// The single collector for GitHub Actions. Replaces the
+/// The collector for one account's Actions data. Replaces the
 /// `MultiCollector { Claude, Codex, OpenCode }` family.
 pub struct GhCollector {
+    /// The account this collector polls. Namespaces every cache key so a
+    /// future multi-account merge can't collide across accounts.
+    profile: Profile,
+    /// Network transport derived from the profile (gh CLI or Forgejo HTTP).
+    transport: Transport,
     scope: RepoScope,
     cfg: CollectorConfig,
     state: GhState,
     repos: Vec<DiscoveredRepo>,
-    /// "owner/name"s with an in-progress run on the previous tick.
-    /// Polled on the fast (hot) cadence for snappy updates.
+    /// "owner/name"s (account-namespaced) with an in-progress run on the
+    /// previous tick. Polled on the fast (hot) cadence for snappy updates.
     hot_repos: HashSet<String>,
-    /// Latest parsed run rows per repo. Rebuilt into `state.runs` every
-    /// tick. A 304 (NotModified) on a repo's run-list leaves its entry
-    /// untouched — that's the whole point: unchanged repos cost no quota.
+    /// Latest parsed run rows per (account-namespaced) repo. Rebuilt into
+    /// `state.runs` every tick. A 304 (NotModified) on a repo's run-list
+    /// leaves its entry untouched — that's the whole point: unchanged
+    /// repos cost no quota.
     runs_by_repo: HashMap<String, Vec<WorkflowRun>>,
-    /// Last ETag seen per request path (run-lists, repo discovery, job
-    /// trees). Sent back as `If-None-Match`; GitHub answers 304 (free) when
-    /// the resource is unchanged. Evicted when a repo leaves the active set.
+    /// Last ETag seen per `"{account} {path}"` (run-lists, repo discovery,
+    /// job trees). Sent back as `If-None-Match`; GitHub answers 304 (free)
+    /// when the resource is unchanged. Evicted when a repo leaves the
+    /// active set.
     etags: HashMap<String, String>,
-    /// Epoch seconds of the last job-tree fetch per (repo, run_id), used to
-    /// throttle per-run job polling (and stop navigation spam re-firing it).
+    /// Epoch seconds of the last job-tree fetch per (namespaced repo,
+    /// run_id), used to throttle per-run job polling (and stop navigation
+    /// spam re-firing it).
     last_job_fetch: HashMap<(String, u64), u64>,
     /// Per-class next-due timestamps (epoch seconds). 0 means "due now",
     /// which is the cold-start state so the first tick does a full sweep.
@@ -331,11 +407,11 @@ pub struct GhCollector {
     /// (304). Used by the live smoke test and `--once` diagnostics.
     paid_requests: u64,
     free_requests: u64,
-    /// Per-(repo, run_id) cached job/step trees for completed runs.
-    /// Completed runs' job trees are immutable, so once we've seen them
-    /// we never need to re-fetch.
+    /// Per-(namespaced repo, run_id) cached job/step trees for completed
+    /// runs. Completed runs' job trees are immutable, so once we've seen
+    /// them we never need to re-fetch.
     ///
-    /// Persisted to `~/.cache/ghtop/jobs_v2.json` when dirty so the cache
+    /// Persisted to `~/.cache/ghtop/jobs_v3.json` when dirty so the cache
     /// survives process restarts.
     jobs_cache: HashMap<(String, u64), Vec<JobInfo>>,
     jobs_cache_dirty: bool,
@@ -346,11 +422,32 @@ pub struct GhCollector {
 }
 
 impl GhCollector {
+    /// Legacy single-account constructor (github.com via `gh`'s active
+    /// account). Equivalent to `with_profile(scope, cfg,
+    /// Profile::legacy_github())`.
     pub fn new(scope: RepoScope, cfg: CollectorConfig) -> Self {
+        Self::with_profile(scope, cfg, Profile::legacy_github())
+    }
+
+    /// Build a collector bound to one account profile.
+    pub fn with_profile(scope: RepoScope, cfg: CollectorConfig, profile: Profile) -> Self {
+        let transport = profile.transport();
+        let state = GhState {
+            // A lone collector's snapshot always carries exactly its own
+            // quota entry; the worker concatenates across collectors.
+            quotas: vec![AccountQuota {
+                account: profile.name.clone(),
+                kind: profile.kind,
+                quota: ApiQuota::default(),
+            }],
+            ..GhState::default()
+        };
         Self {
+            profile,
+            transport,
             scope,
             cfg,
-            state: GhState::default(),
+            state,
             repos: Vec::new(),
             hot_repos: HashSet::new(),
             runs_by_repo: HashMap::new(),
@@ -367,6 +464,22 @@ impl GhCollector {
             jobs_cache_dirty: false,
             org_caps_cache: HashMap::new(),
         }
+    }
+
+    /// The account profile this collector is bound to.
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// ETag map key: `"{account} {path}"`.
+    fn etag_key(&self, path: &str) -> String {
+        format!("{} {}", self.profile.name, path)
+    }
+
+    /// Repo-scoped cache key: `"{account}:{owner}/{repo}"`. Applied at the
+    /// map boundaries so `WorkflowRun.repo` stays plain `owner/name`.
+    fn ns_repo(&self, repo: &str) -> String {
+        format!("{}:{}", self.profile.name, repo)
     }
 
     /// Lifetime `(paid, free)` request counts. Free = 304 Not Modified
@@ -387,6 +500,27 @@ impl GhCollector {
     /// without invoking `gh`. Not intended for production paths.
     pub fn state_mut(&mut self) -> &mut GhState {
         &mut self.state
+    }
+
+    /// This collector's own quota entry (`state.quotas[0]` — seeded by
+    /// the constructor).
+    fn quota(&self) -> &ApiQuota {
+        &self.state.quotas[0].quota
+    }
+
+    fn quota_mut(&mut self) -> &mut ApiQuota {
+        &mut self.state.quotas[0].quota
+    }
+
+    /// Mark/clear this collector's account in `state.auth_failed`.
+    fn set_auth_failed(&mut self, failed: bool) {
+        if failed {
+            if !self.state.auth_failed.contains(&self.profile.name) {
+                self.state.auth_failed.push(self.profile.name.clone());
+            }
+        } else {
+            self.state.auth_failed.retain(|a| a != &self.profile.name);
+        }
     }
 
     /// One collection tick.
@@ -471,23 +605,29 @@ impl GhCollector {
     }
 
     /// Refresh the (free) core rate-limit numbers without disturbing the
-    /// per-org billing rows already in `state.quota`.
+    /// per-org billing rows already in `state.quotas`.
     fn refresh_rate_limit(&mut self, now: u64) {
-        if let Some(q) = gh_rate_limit() {
-            self.state.quota.core_used = q.core_used;
-            self.state.quota.core_limit = q.core_limit;
-            self.state.quota.core_resets_at = q.core_resets_at;
-            self.state.quota.updated_at = now;
+        // Forgejo has no `/rate_limit` endpoint — leave the quota fields
+        // at their defaults so the panel can render "unknown".
+        if self.profile.kind != ProviderKind::GitHub {
+            return;
+        }
+        if let Some(q) = gh_rate_limit(&self.transport) {
+            let quota = self.quota_mut();
+            quota.core_used = q.core_used;
+            quota.core_limit = q.core_limit;
+            quota.core_resets_at = q.core_resets_at;
+            quota.updated_at = now;
         }
     }
 
     /// Current quota pressure from the last-known rate-limit numbers.
     fn pressure(&self) -> Pressure {
-        let limit = self.state.quota.core_limit;
+        let limit = self.quota().core_limit;
         if limit == 0 {
             return Pressure::Normal; // unknown yet — don't throttle blind
         }
-        let remaining = limit.saturating_sub(self.state.quota.core_used);
+        let remaining = limit.saturating_sub(self.quota().core_used);
         if remaining == 0 {
             return Pressure::Exhausted;
         }
@@ -507,7 +647,7 @@ impl GhCollector {
         if self.pressure() == Pressure::Exhausted {
             // Wait for the reset (plus tiny jitter so multiple ghtop
             // instances don't stampede the moment the window rolls over).
-            let reset = self.state.quota.core_resets_at.max(now + 60);
+            let reset = self.quota().core_resets_at.max(now + 60);
             self.state.paused_until = reset + (now % 7);
         } else if self.state.paused_until != 0 && now >= self.state.paused_until {
             // Pause elapsed and quota is no longer zero — resume hard.
@@ -536,10 +676,13 @@ impl GhCollector {
         selected: Option<(String, u64)>,
         now: u64,
     ) {
+        let account = self.profile.name.clone();
+
         // Step 1: re-hydrate completed runs from the persistent cache (free).
         for run in &mut self.state.runs {
             if run.jobs.is_empty() {
-                if let Some(cached) = self.jobs_cache.get(&(run.repo.clone(), run.run_id)) {
+                let key = (format!("{account}:{}", run.repo), run.run_id);
+                if let Some(cached) = self.jobs_cache.get(&key) {
                     run.jobs = cached.clone();
                 }
             }
@@ -560,6 +703,7 @@ impl GhCollector {
         }
 
         for (repo, run_id) in targets {
+            let ns_repo = format!("{account}:{repo}");
             let (has_jobs, completed) = self
                 .state
                 .runs
@@ -586,7 +730,7 @@ impl GhCollector {
             } else {
                 self.cfg.interval_hot
             };
-            if let Some(&last) = self.last_job_fetch.get(&(repo.clone(), run_id)) {
+            if let Some(&last) = self.last_job_fetch.get(&(ns_repo.clone(), run_id)) {
                 if now.saturating_sub(last) < spacing {
                     continue;
                 }
@@ -595,16 +739,25 @@ impl GhCollector {
             // Conditional fetch on the ETag-capable jobs endpoint: a 304
             // (unchanged in-progress run) costs no quota.
             let path = jobs_path(&repo, run_id);
-            let etag = self.etags.get(&path).cloned();
-            match gh_api_conditional(&path, etag.as_deref()) {
+            let etag = self.etags.get(&self.etag_key(&path)).cloned();
+            match self.transport.api_conditional(&path, etag.as_deref()) {
                 CondResult::Modified { body, etag } => {
                     self.paid_requests += 1;
-                    self.last_job_fetch.insert((repo.clone(), run_id), now);
+                    self.last_job_fetch.insert((ns_repo.clone(), run_id), now);
                     if let Some(e) = etag {
-                        self.etags.insert(path.clone(), e);
+                        self.etags.insert(self.etag_key(&path), e);
                     }
-                    if let Ok(resp) = serde_json::from_slice::<RawJobsResponse>(&body) {
-                        let jobs = parse_jobs(resp.jobs);
+                    let parsed = if self.profile.kind == ProviderKind::Forgejo {
+                        // Bare JSON array (no `{jobs:[]}` envelope).
+                        serde_json::from_slice::<Vec<RawJobForgejo>>(&body)
+                            .map(parse_jobs_forgejo)
+                            .ok()
+                    } else {
+                        serde_json::from_slice::<RawJobsResponse>(&body)
+                            .map(|resp| parse_jobs(resp.jobs))
+                            .ok()
+                    };
+                    if let Some(jobs) = parsed {
                         let mut done = false;
                         if let Some(run) = self
                             .state
@@ -616,14 +769,14 @@ impl GhCollector {
                             done = run.status == RunStatus::Completed;
                         }
                         if done {
-                            self.jobs_cache.insert((repo.clone(), run_id), jobs);
+                            self.jobs_cache.insert((ns_repo.clone(), run_id), jobs);
                             self.jobs_cache_dirty = true;
                         }
                     }
                 }
                 CondResult::NotModified => {
                     self.free_requests += 1;
-                    self.last_job_fetch.insert((repo.clone(), run_id), now);
+                    self.last_job_fetch.insert((ns_repo.clone(), run_id), now);
                 }
                 CondResult::RateLimited | CondResult::Err => { /* keep existing */ }
             }
@@ -640,6 +793,11 @@ impl GhCollector {
     }
 
     fn refresh_annotations_for_selected(&mut self, repo: &str, run_id: u64) {
+        // Check-run annotations are a GitHub-only concept; on Forgejo the
+        // endpoint would 404 for every selected run.
+        if self.profile.kind != ProviderKind::GitHub {
+            return;
+        }
         let Some(run_idx) = self
             .state
             .runs
@@ -672,9 +830,10 @@ impl GhCollector {
 
         let fetched: Vec<(u64, Vec<crate::model::workflow::Annotation>)> = targets
             .into_iter()
-            .map(|id| (id, gh_check_run_annotations(repo, id)))
+            .map(|id| (id, gh_check_run_annotations(&self.transport, repo, id)))
             .collect();
 
+        let ns_repo = self.ns_repo(repo);
         let run = &mut self.state.runs[run_idx];
         let completed = run.status == RunStatus::Completed;
         for (id, anns) in fetched {
@@ -686,8 +845,7 @@ impl GhCollector {
             }
         }
         if completed {
-            self.jobs_cache
-                .insert((repo.to_string(), run_id), run.jobs.clone());
+            self.jobs_cache.insert((ns_repo, run_id), run.jobs.clone());
             self.jobs_cache_dirty = true;
         }
     }
@@ -704,15 +862,15 @@ impl GhCollector {
                         pushed_at: 0,
                     }];
                 }
-                self.state.auth_failed = false;
+                self.set_auth_failed(false);
             }
             RepoScope::Auto => {
-                let etag = self.etags.get(REPO_LIST_PATH).cloned();
-                match gh_api_conditional(REPO_LIST_PATH, etag.as_deref()) {
+                let etag = self.etags.get(&self.etag_key(REPO_LIST_PATH)).cloned();
+                match self.transport.api_conditional(REPO_LIST_PATH, etag.as_deref()) {
                     CondResult::Modified { body, etag } => {
                         self.paid_requests += 1;
                         if let Some(e) = etag {
-                            self.etags.insert(REPO_LIST_PATH.to_string(), e);
+                            self.etags.insert(self.etag_key(REPO_LIST_PATH), e);
                         }
                         if let Ok(raw) = serde_json::from_slice::<Vec<RawRepo>>(&body) {
                             let cutoff = now_secs().saturating_sub(self.cfg.stale_push_secs);
@@ -726,17 +884,17 @@ impl GhCollector {
                             repos.truncate(self.cfg.max_repos);
                             self.repos = repos;
                         }
-                        self.state.auth_failed = false;
+                        self.set_auth_failed(false);
                     }
                     CondResult::NotModified => {
                         self.free_requests += 1;
-                        self.state.auth_failed = false;
+                        self.set_auth_failed(false);
                     }
                     // A 403 here is quota pressure, not an auth problem —
                     // keep the prior repo set and let backoff handle it.
                     CondResult::RateLimited => {}
                     CondResult::Err => {
-                        self.state.auth_failed = true;
+                        self.set_auth_failed(true);
                     }
                 }
             }
@@ -754,7 +912,14 @@ impl GhCollector {
         if self.hot_repos.is_empty() {
             return;
         }
-        let repos: Vec<String> = self.hot_repos.iter().cloned().collect();
+        // Hot entries are account-namespaced; strip the prefix to recover
+        // the plain "owner/name" the API paths are built from.
+        let prefix = format!("{}:", self.profile.name);
+        let repos: Vec<String> = self
+            .hot_repos
+            .iter()
+            .map(|r| r.strip_prefix(&prefix).unwrap_or(r).to_string())
+            .collect();
         for repo in repos {
             self.refresh_runs_for_repo(&repo);
         }
@@ -765,16 +930,25 @@ impl GhCollector {
     /// replaces it and stores the new ETag.
     fn refresh_runs_for_repo(&mut self, repo: &str) {
         let path = run_list_path(repo, self.cfg.runs_per_repo);
-        let etag = self.etags.get(&path).cloned();
-        match gh_api_conditional(&path, etag.as_deref()) {
+        let etag = self.etags.get(&self.etag_key(&path)).cloned();
+        match self.transport.api_conditional(&path, etag.as_deref()) {
             CondResult::Modified { body, etag } => {
                 self.paid_requests += 1;
                 if let Some(e) = etag {
-                    self.etags.insert(path.clone(), e);
+                    self.etags.insert(self.etag_key(&path), e);
                 }
-                if let Ok(resp) = serde_json::from_slice::<RawRunsResponse>(&body) {
-                    self.runs_by_repo
-                        .insert(repo.to_string(), parse_runs_rest(repo, resp.workflow_runs));
+                let parsed = if self.profile.kind == ProviderKind::Forgejo {
+                    // Same envelope, Gitea-shaped run objects.
+                    serde_json::from_slice::<RawRunsResponseForgejo>(&body)
+                        .map(|resp| parse_runs_forgejo(repo, resp.workflow_runs))
+                        .ok()
+                } else {
+                    serde_json::from_slice::<RawRunsResponse>(&body)
+                        .map(|resp| parse_runs_rest(repo, resp.workflow_runs))
+                        .ok()
+                };
+                if let Some(runs) = parsed {
+                    self.runs_by_repo.insert(self.ns_repo(repo), runs);
                 }
             }
             CondResult::NotModified => {
@@ -798,6 +972,7 @@ impl GhCollector {
         for runs in self.runs_by_repo.values() {
             for r in runs {
                 let mut run = r.clone();
+                run.account = self.profile.name.clone();
                 if let Some(jobs) = prior.get(&(run.repo.clone(), run.run_id)) {
                     run.jobs = jobs.clone();
                 }
@@ -813,10 +988,13 @@ impl GhCollector {
     /// `/user/repos` discovery ETag) are preserved.
     fn evict_stale_caches(&mut self) {
         let active: HashSet<String> = self.repos.iter().map(|r| r.name.clone()).collect();
-        self.runs_by_repo.retain(|repo, _| active.contains(repo));
+        let active_ns: HashSet<String> = self.repos.iter().map(|r| self.ns_repo(&r.name)).collect();
+        self.runs_by_repo.retain(|repo, _| active_ns.contains(repo));
         self.last_job_fetch
-            .retain(|(repo, _), _| active.contains(repo));
-        self.etags.retain(|path, _| {
+            .retain(|(repo, _), _| active_ns.contains(repo));
+        self.etags.retain(|key, _| {
+            // Strip the "{account} " prefix to recover the request path.
+            let path = key.split_once(' ').map(|(_, p)| p).unwrap_or(key);
             if !path.starts_with("/repos/") {
                 return true;
             }
@@ -826,7 +1004,7 @@ impl GhCollector {
         });
     }
 
-    /// Refresh `state.quota.orgs` (per-org Actions usage for the current
+    /// Refresh the quota's `orgs` (per-org Actions usage for the current
     /// month) and the matching `orgs_period` label.
     ///
     /// Usage data is always re-fetched (it changes minute-to-minute).
@@ -834,14 +1012,19 @@ impl GhCollector {
     /// change in a session and the extra API calls would otherwise blow
     /// our REST quota with many orgs.
     fn refresh_org_billing(&mut self) {
-        let Some(orgs) = gh_list_orgs() else {
+        // Actions billing/minutes are GitHub-only concepts — Forgejo
+        // accounts leave `quota.orgs` empty.
+        if self.profile.kind != ProviderKind::GitHub {
+            return;
+        }
+        let Some(orgs) = gh_list_orgs(&self.transport) else {
             return;
         };
         let (year, month) = current_year_month();
         let period = format_period(year, month);
         let mut rows: Vec<OrgBilling> = Vec::new();
         for org in orgs {
-            let Some(minutes) = gh_org_actions_minutes(&org, year, month) else {
+            let Some(minutes) = gh_org_actions_minutes(&self.transport, &org, year, month) else {
                 continue;
             };
             let (included, extra) = self.org_caps(&org);
@@ -857,28 +1040,32 @@ impl GhCollector {
                 .cmp(&a.minutes_used)
                 .then(a.org.cmp(&b.org))
         });
-        self.state.quota.orgs = rows;
-        self.state.quota.orgs_period = period;
+        self.quota_mut().orgs = rows;
+        self.quota_mut().orgs_period = period;
     }
 
     /// Per-org `(included_minutes, extra_minutes)`. Cached after first hit.
     fn org_caps(&mut self, org: &str) -> (Option<u64>, u64) {
+        if self.profile.kind != ProviderKind::GitHub {
+            return (None, 0);
+        }
         if let Some(cached) = self.org_caps_cache.get(org) {
             return *cached;
         }
-        let included = gh_org_plan(org);
-        let extra = gh_org_actions_extra_budget(org);
+        let included = gh_org_plan(&self.transport, org);
+        let extra = gh_org_actions_extra_budget(&self.transport, org);
         self.org_caps_cache.insert(org.to_string(), (included, extra));
         (included, extra)
     }
 
     fn recompute_hot_repos(&mut self) {
+        let account = self.profile.name.clone();
         self.hot_repos = self
             .state
             .runs
             .iter()
             .filter(|r| r.status.is_active())
-            .map(|r| r.repo.clone())
+            .map(|r| format!("{account}:{}", r.repo))
             .collect();
     }
 
@@ -886,127 +1073,19 @@ impl GhCollector {
 
 // --- gh shell helpers -------------------------------------------------------
 
-/// Run `gh` with the given args. Returns stdout bytes on success, `None`
-/// on any failure (non-zero exit, gh not installed, etc.). Stderr is
-/// discarded to keep the TUI clean.
-fn gh_cmd(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").args(args).output().ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
-    }
-}
-
-/// True iff `gh auth status` succeeds.
+/// True iff `gh auth status` succeeds. Legacy startup gate; the multi-account
+/// path calls `Transport::auth_status()` per profile instead.
 pub fn gh_auth_status() -> bool {
-    gh_cmd(&["auth", "status"]).is_some()
+    Profile::legacy_github().transport().auth_status()
 }
 
 /// `/user/repos` returns every repo the token can see across personal,
 /// collaborator, and org-member affiliations. `gh repo list` (no owner)
 /// only returns the authenticated user's own repos, which silently hides
-/// org-owned repos like `PhishSpot/phishspot-platform`.
+/// org-owned repos like `PhishSpot/phishspot-platform`. (Forgejo accepts
+/// the same path; unknown query params are ignored there.)
 const REPO_LIST_PATH: &str =
     "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member&sort=pushed&direction=desc";
-
-/// Outcome of a conditional (ETag) GET.
-enum CondResult {
-    /// 2xx — fresh body and (usually) a new ETag to remember.
-    Modified { body: Vec<u8>, etag: Option<String> },
-    /// 304 — resource unchanged. Costs **no** quota; reuse cached data.
-    NotModified,
-    /// 403/429 — rate-limited / secondary limit. Not an auth failure.
-    RateLimited,
-    /// Anything else (auth error, 404, network, malformed). Non-fatal.
-    Err,
-}
-
-/// Conditional GET against the GitHub REST API via `gh api -i`.
-///
-/// Passing the last-seen ETag as `If-None-Match` lets GitHub answer `304 Not
-/// Modified` when nothing changed — and a 304 does **not** count against the
-/// REST quota, which is the whole point. `gh` exits non-zero on a 304/403 but
-/// still emits the status line + headers (and any body) with `-i`; depending
-/// on the `gh` version that payload lands on stdout or stderr, so we parse
-/// whichever stream carries the `HTTP/…` status line.
-fn gh_api_conditional(path: &str, etag: Option<&str>) -> CondResult {
-    let inm;
-    let mut args: Vec<&str> = vec!["api", "-i", path];
-    if let Some(tag) = etag {
-        inm = format!("If-None-Match: {}", tag);
-        args.push("-H");
-        args.push(&inm);
-    }
-    let out = match Command::new("gh").args(&args).output() {
-        Ok(o) => o,
-        Err(_) => return CondResult::Err,
-    };
-    if contains_http_status(&out.stdout) {
-        parse_http_response(&out.stdout)
-    } else if contains_http_status(&out.stderr) {
-        parse_http_response(&out.stderr)
-    } else {
-        CondResult::Err
-    }
-}
-
-/// True if `bytes` contains an HTTP status line (`HTTP/…`).
-fn contains_http_status(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .any(|l| l.starts_with("HTTP/"))
-}
-
-/// Parse a `gh api -i` payload (status line + headers + optional body) into a
-/// `CondResult`. The body is split off the raw bytes (not the lossy string)
-/// so non-ASCII JSON round-trips intact.
-fn parse_http_response(bytes: &[u8]) -> CondResult {
-    let text = String::from_utf8_lossy(bytes);
-    let status = text
-        .lines()
-        .find(|l| l.starts_with("HTTP/"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok());
-    let status = match status {
-        Some(s) => s,
-        None => return CondResult::Err,
-    };
-    match status {
-        304 => return CondResult::NotModified,
-        403 | 429 => return CondResult::RateLimited,
-        s if !(200..300).contains(&s) => return CondResult::Err,
-        _ => {}
-    }
-    let etag = text
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
-        .and_then(|l| l.split_once(':'))
-        .map(|(_, v)| v.trim().to_string())
-        .filter(|s| !s.is_empty());
-    CondResult::Modified {
-        body: split_body(bytes),
-        etag,
-    }
-}
-
-/// Return the bytes after the first blank line (the HTTP header/body
-/// separator). Handles both CRLF and LF line endings.
-fn split_body(bytes: &[u8]) -> Vec<u8> {
-    if let Some(pos) = find_subslice(bytes, b"\r\n\r\n") {
-        bytes[pos + 4..].to_vec()
-    } else if let Some(pos) = find_subslice(bytes, b"\n\n") {
-        bytes[pos + 2..].to_vec()
-    } else {
-        Vec::new()
-    }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
-}
 
 /// `/repos/{owner}/{repo}/actions/runs?per_page=N` — the ETag-capable REST
 /// endpoint we poll instead of `gh run list`.
@@ -1022,11 +1101,16 @@ fn jobs_path(repo: &str, run_id: u64) -> String {
 
 fn parse_repos(raw: Vec<RawRepo>) -> Vec<DiscoveredRepo> {
     raw.into_iter()
-        .filter(|r| !r.archived)
+        .filter(|r| !r.archived && !r.name_with_owner.is_empty())
         .map(|r| DiscoveredRepo {
             name: r.name_with_owner,
             default_branch: r.default_branch.unwrap_or_default(),
-            pushed_at: r.pushed_at.as_deref().map(iso_to_epoch).unwrap_or(0),
+            pushed_at: r
+                .pushed_at
+                .as_deref()
+                .or(r.updated_at.as_deref())
+                .map(iso_to_epoch)
+                .unwrap_or(0),
         })
         .collect()
 }
@@ -1041,6 +1125,7 @@ fn parse_runs_rest(repo: &str, raw: Vec<RawRunRest>) -> Vec<WorkflowRun> {
             WorkflowRun {
                 run_id: r.id,
                 run_number: r.run_number,
+                account: String::new(),
                 repo: repo.to_string(),
                 workflow_name: pick_workflow_name(&r.name, &r.display_title),
                 branch: r.head_branch,
@@ -1067,6 +1152,7 @@ fn parse_runs(repo: &str, raw: Vec<RawRun>) -> Vec<WorkflowRun> {
             WorkflowRun {
                 run_id: r.database_id,
                 run_number: r.number,
+                account: String::new(),
                 repo: repo.to_string(),
                 workflow_name: pick_workflow_name(&r.workflow_name, &r.display_title),
                 branch: r.head_branch,
@@ -1118,6 +1204,71 @@ fn parse_jobs(raw: Vec<RawJob>) -> Vec<JobInfo> {
         .collect()
 }
 
+/// Map Forgejo/Gitea's single `status` string to our `(RunStatus, conclusion)`
+/// pair. Gitea folds the conclusion into the status (`success`, `failure`,
+/// …) instead of using GitHub's separate `status` + `conclusion` fields.
+/// Unknown values fall back to `Queued` — same safe-default philosophy as
+/// `RunStatus::parse`.
+fn gitea_status(raw: &str) -> (RunStatus, Option<Conclusion>) {
+    match raw {
+        "waiting" | "blocked" | "pending" | "queued" => (RunStatus::Queued, None),
+        "running" => (RunStatus::InProgress, None),
+        "success" => (RunStatus::Completed, Some(Conclusion::Success)),
+        "failure" => (RunStatus::Completed, Some(Conclusion::Failure)),
+        "cancelled" => (RunStatus::Completed, Some(Conclusion::Cancelled)),
+        "skipped" => (RunStatus::Completed, Some(Conclusion::Skipped)),
+        _ => (RunStatus::Queued, None),
+    }
+}
+
+/// Map the Forgejo/Gitea `/actions/runs` payload into our `WorkflowRun`
+/// model. `WorkflowRun` has no started-at field, so `started`/`stopped`
+/// are ignored — `created`/`updated` bound the run closely enough for the
+/// duration display.
+fn parse_runs_forgejo(repo: &str, raw: Vec<RawRunForgejo>) -> Vec<WorkflowRun> {
+    raw.into_iter()
+        .map(|r| {
+            let (status, conclusion) = gitea_status(&r.status);
+            WorkflowRun {
+                run_id: r.id,
+                run_number: r.index_in_repo,
+                account: String::new(),
+                repo: repo.to_string(),
+                workflow_name: r.workflow_id,
+                branch: r.prettyref,
+                event: r.event,
+                status,
+                conclusion,
+                actor: String::new(),
+                commit_sha: r.commit_sha,
+                commit_message: r.title,
+                created_at: iso_to_epoch(&r.created),
+                updated_at: iso_to_epoch(&r.updated),
+                html_url: r.html_url,
+                jobs: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Map Forgejo/Gitea job objects into `JobInfo`. The API exposes no
+/// timestamps, conclusion, or steps — only the Gitea-vocabulary status —
+/// so everything else stays defaulted and `steps` is left empty.
+fn parse_jobs_forgejo(raw: Vec<RawJobForgejo>) -> Vec<JobInfo> {
+    raw.into_iter()
+        .map(|j| {
+            let (status, conclusion) = gitea_status(&j.status);
+            JobInfo {
+                id: j.id,
+                name: j.name,
+                status: Some(status),
+                conclusion,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 struct RawAnnotation {
     #[serde(default)]
@@ -1135,12 +1286,16 @@ struct RawAnnotation {
 /// Fetch check-run annotations for a job. Returns an empty vec on any
 /// failure — annotations are decorative; we never want a fetch glitch to
 /// hide the rest of the run detail.
-fn gh_check_run_annotations(repo: &str, check_run_id: u64) -> Vec<crate::model::workflow::Annotation> {
-    let path = format!("repos/{}/check-runs/{}/annotations", repo, check_run_id);
-    let Some(bytes) = gh_cmd(&["api", &path]) else {
+fn gh_check_run_annotations(
+    transport: &Transport,
+    repo: &str,
+    check_run_id: u64,
+) -> Vec<crate::model::workflow::Annotation> {
+    let path = format!("/repos/{}/check-runs/{}/annotations", repo, check_run_id);
+    let Some(value) = transport.api(&path) else {
         return Vec::new();
     };
-    let raw: Vec<RawAnnotation> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let raw: Vec<RawAnnotation> = serde_json::from_value(value).unwrap_or_default();
     raw.into_iter()
         .map(|r| crate::model::workflow::Annotation {
             level: r.annotation_level,
@@ -1152,9 +1307,9 @@ fn gh_check_run_annotations(repo: &str, check_run_id: u64) -> Vec<crate::model::
         .collect()
 }
 
-fn gh_rate_limit() -> Option<ApiQuota> {
-    let bytes = gh_cmd(&["api", "/rate_limit"])?;
-    let raw: RawRateLimit = serde_json::from_slice(&bytes).ok()?;
+fn gh_rate_limit(transport: &Transport) -> Option<ApiQuota> {
+    let value = transport.api("/rate_limit")?;
+    let raw: RawRateLimit = serde_json::from_value(value).ok()?;
     Some(ApiQuota {
         core_used: raw.resources.core.used,
         core_limit: raw.resources.core.limit,
@@ -1172,9 +1327,9 @@ fn format_period(year: i32, month: u32) -> String {
         .unwrap_or_else(|| format!("{year}-{month:02}"))
 }
 
-fn gh_list_orgs() -> Option<Vec<String>> {
-    let bytes = gh_cmd(&["api", "/user/orgs"])?;
-    let raw: Vec<RawOrg> = serde_json::from_slice(&bytes).ok()?;
+fn gh_list_orgs(transport: &Transport) -> Option<Vec<String>> {
+    let value = transport.api("/user/orgs")?;
+    let raw: Vec<RawOrg> = serde_json::from_value(value).ok()?;
     Some(raw.into_iter().map(|o| o.login).collect())
 }
 
@@ -1182,13 +1337,18 @@ fn gh_list_orgs() -> Option<Vec<String>> {
 /// caller picks the period; we always scope explicitly so the panel can
 /// label what the user is looking at. `None` when the org has no
 /// billing visibility for this token.
-fn gh_org_actions_minutes(org: &str, year: i32, month: u32) -> Option<u64> {
+fn gh_org_actions_minutes(
+    transport: &Transport,
+    org: &str,
+    year: i32,
+    month: u32,
+) -> Option<u64> {
     let path = format!(
         "/organizations/{}/settings/billing/usage?year={}&month={}",
         org, year, month
     );
-    let bytes = gh_cmd(&["api", &path])?;
-    let raw: RawOrgBilling = serde_json::from_slice(&bytes).ok()?;
+    let value = transport.api(&path)?;
+    let raw: RawOrgBilling = serde_json::from_value(value).ok()?;
     let total: f64 = raw
         .usage_items
         .iter()
@@ -1207,10 +1367,9 @@ fn current_year_month() -> (i32, u32) {
 /// for private repos. Values from GitHub's published pricing matrix.
 /// Returns `None` when the plan name is unknown or `/orgs/{org}` is
 /// inaccessible.
-fn gh_org_plan(org: &str) -> Option<u64> {
+fn gh_org_plan(transport: &Transport, org: &str) -> Option<u64> {
     let path = format!("/orgs/{}", org);
-    let bytes = gh_cmd(&["api", &path])?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let v = transport.api(&path)?;
     let name = v
         .get("plan")
         .and_then(|p| p.get("name"))
@@ -1227,12 +1386,9 @@ fn gh_org_plan(org: &str) -> Option<u64> {
 /// Linux-equivalent minutes ($0.008/min at the time of writing). Returns
 /// 0 when no overage is authorised, no `actions` budget is configured,
 /// or the budgets endpoint isn't reachable.
-fn gh_org_actions_extra_budget(org: &str) -> u64 {
+fn gh_org_actions_extra_budget(transport: &Transport, org: &str) -> u64 {
     let path = format!("/organizations/{}/settings/billing/budgets", org);
-    let Some(bytes) = gh_cmd(&["api", &path]) else {
-        return 0;
-    };
-    let Ok(v): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else {
+    let Some(v) = transport.api(&path) else {
         return 0;
     };
     let Some(arr) = v.get("budgets").and_then(|b| b.as_array()) else {
@@ -1295,10 +1451,11 @@ fn iso_to_epoch(s: &str) -> u64 {
 // --- worker thread ----------------------------------------------------------
 
 /// What the main thread sends to the worker when it wants a tick. Carries
-/// the currently-selected run so the worker fetches its jobs/steps.
+/// the currently-selected run as `(account, repo, run_id)` so the worker
+/// can route the jobs/steps refresh to the collector that owns the run.
 #[derive(Debug, Clone)]
 pub struct TickRequest {
-    pub selected: Option<(String, u64)>,
+    pub selected: Option<(String, String, u64)>,
 }
 
 /// Handle held by the main thread; the worker owns the actual collector.
@@ -1313,7 +1470,7 @@ impl GhHandle {
     /// Queue a tick. Non-blocking. Returns `false` only when the worker
     /// has died (rx side dropped); callers can treat that as "the
     /// background collector is gone" and stop requesting.
-    pub fn request_tick(&self, selected: Option<(String, u64)>) -> bool {
+    pub fn request_tick(&self, selected: Option<(String, String, u64)>) -> bool {
         self.tx.send(TickRequest { selected }).is_ok()
     }
 
@@ -1329,20 +1486,48 @@ impl GhHandle {
     }
 }
 
-/// Spawn the worker thread and return the handle. The worker owns the
-/// `GhCollector` for its lifetime; on each `TickRequest` it runs
-/// `collect()` and ships a snapshot back over the result channel.
+/// Merge one collector's snapshot into the multi-account state. Runs are
+/// concatenated and re-sorted newest-first across all accounts (each
+/// collector sorts its own runs, but the merged list must interleave by
+/// recency, not group by account); quotas are concatenated in collector
+/// order; `auth_failed` is deduped; the timestamps take the max so
+/// "no data yet"/paused banners survive.
+fn merge_state(into: &mut GhState, from: &GhState) {
+    into.runs.extend(from.runs.iter().cloned());
+    // Stable sort: runs with equal timestamps keep collector order.
+    into.runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    into.quotas.extend(from.quotas.iter().cloned());
+    for account in &from.auth_failed {
+        if !into.auth_failed.contains(account) {
+            into.auth_failed.push(account.clone());
+        }
+    }
+    into.last_refresh_at = into.last_refresh_at.max(from.last_refresh_at);
+    into.paused_until = into.paused_until.max(from.paused_until);
+}
+
+/// Spawn the worker thread with one collector per account profile and
+/// return the handle. The worker owns the collectors for its lifetime;
+/// on each `TickRequest` it runs every collector's `collect()` in
+/// sequence and ships the merged snapshot back over the result channel.
 ///
 /// The thread exits cleanly when the main thread drops the handle (the
 /// request channel returns `Err` from `recv`).
-pub fn spawn_worker(scope: RepoScope, cfg: CollectorConfig) -> GhHandle {
+pub fn spawn_worker_multi(
+    profiles: Vec<Profile>,
+    scope: RepoScope,
+    cfg: CollectorConfig,
+) -> GhHandle {
     let (tick_tx, tick_rx) = mpsc::channel::<TickRequest>();
     let (state_tx, state_rx) = mpsc::channel::<GhState>();
 
     thread::Builder::new()
         .name("ghtop-collector".into())
         .spawn(move || {
-            let mut collector = GhCollector::new(scope, cfg);
+            let mut collectors: Vec<GhCollector> = profiles
+                .into_iter()
+                .map(|p| GhCollector::with_profile(scope.clone(), cfg.clone(), p))
+                .collect();
             while let Ok(mut req) = tick_rx.recv() {
                 // Coalesce the backlog: a burst of navigation ticks collapses
                 // to a single collect() with the freshest selection, so
@@ -1350,8 +1535,23 @@ pub fn spawn_worker(scope: RepoScope, cfg: CollectorConfig) -> GhHandle {
                 while let Ok(newer) = tick_rx.try_recv() {
                     req = newer;
                 }
-                collector.collect(TickScope::Fast, req.selected);
-                if state_tx.send(collector.state().clone()).is_err() {
+                let mut merged = GhState::default();
+                for collector in &mut collectors {
+                    // Route the selected-jobs refresh only to the collector
+                    // whose account owns the selected run.
+                    let selected = req.selected.as_ref().and_then(
+                        |(account, repo, run_id)| {
+                            if *account == collector.profile.name {
+                                Some((repo.clone(), *run_id))
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    collector.collect(TickScope::Fast, selected);
+                    merge_state(&mut merged, collector.state());
+                }
+                if state_tx.send(merged).is_err() {
                     break; // main thread dropped the handle
                 }
             }
@@ -1364,11 +1564,41 @@ pub fn spawn_worker(scope: RepoScope, cfg: CollectorConfig) -> GhHandle {
     }
 }
 
+/// Legacy single-account entry point: one collector bound to `gh`'s
+/// active account on github.com.
+pub fn spawn_worker(scope: RepoScope, cfg: CollectorConfig) -> GhHandle {
+    spawn_worker_multi(vec![Profile::legacy_github()], scope, cfg)
+}
+
+/// Synchronous multi-account collection for `--once`: one collector per
+/// profile, two ticks each (the second picks up the first run's job detail
+/// and warms the cache), merged into a single snapshot. No worker thread —
+/// the caller prints and exits.
+pub fn collect_once_multi(
+    profiles: Vec<Profile>,
+    scope: RepoScope,
+    cfg: CollectorConfig,
+) -> GhState {
+    let mut merged = GhState::default();
+    for profile in profiles {
+        let mut collector = GhCollector::with_profile(scope.clone(), cfg.clone(), profile);
+        collector.collect(TickScope::Fast, None);
+        let selected = collector
+            .state()
+            .runs
+            .first()
+            .map(|r| (r.repo.clone(), r.run_id));
+        collector.collect(TickScope::Fast, selected);
+        merge_state(&mut merged, collector.state());
+    }
+    merged
+}
+
 // --- jobs cache (persistent) ------------------------------------------------
 
-/// On-disk shape: a flat list so the (repo, run_id) tuple round-trips
-/// cleanly through JSON (HashMap with tuple keys can't serialize as a
-/// map).
+/// On-disk shape: a flat list so the (account, repo, run_id) triple
+/// round-trips cleanly through JSON (HashMap with tuple keys can't
+/// serialize as a map). In memory the key is `("{account}:{repo}", run_id)`.
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct JobsCacheFile {
     entries: Vec<JobsCacheEntry>,
@@ -1376,16 +1606,17 @@ struct JobsCacheFile {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct JobsCacheEntry {
+    account: String,
     repo: String,
     run_id: u64,
     jobs: Vec<JobInfo>,
 }
 
 fn jobs_cache_path() -> Option<PathBuf> {
-    // v2: schema added `JobInfo.id` (databaseId) + `annotations`. Legacy
-    // `jobs.json` entries lacked the id so annotation fetches silently
-    // skipped them; the rename forces a one-time re-fetch on upgrade.
-    dirs::cache_dir().map(|d| d.join("ghtop").join("jobs_v2.json"))
+    // v3: cache keys gained the account namespace for multi-account.
+    // Legacy `jobs_v2.json` is left on disk untouched and simply
+    // cold-starts (a one-time re-fetch on upgrade).
+    dirs::cache_dir().map(|d| d.join("ghtop").join("jobs_v3.json"))
 }
 
 fn load_jobs_cache() -> HashMap<(String, u64), Vec<JobInfo>> {
@@ -1401,7 +1632,7 @@ fn load_jobs_cache() -> HashMap<(String, u64), Vec<JobInfo>> {
     };
     file.entries
         .into_iter()
-        .map(|e| ((e.repo, e.run_id), e.jobs))
+        .map(|e| ((format!("{}:{}", e.account, e.repo), e.run_id), e.jobs))
         .collect()
 }
 
@@ -1416,10 +1647,18 @@ fn save_jobs_cache(cache: &HashMap<(String, u64), Vec<JobInfo>>) {
     }
     let entries: Vec<JobsCacheEntry> = cache
         .iter()
-        .map(|((repo, run_id), jobs)| JobsCacheEntry {
-            repo: repo.clone(),
-            run_id: *run_id,
-            jobs: jobs.clone(),
+        .map(|((ns_repo, run_id), jobs)| {
+            // Split "{account}:{owner}/{repo}" back into its parts.
+            let (account, repo) = ns_repo
+                .split_once(':')
+                .map(|(a, r)| (a.to_string(), r.to_string()))
+                .unwrap_or_else(|| (String::new(), ns_repo.clone()));
+            JobsCacheEntry {
+                account,
+                repo,
+                run_id: *run_id,
+                jobs: jobs.clone(),
+            }
         })
         .collect();
     let file = JobsCacheFile { entries };
@@ -1561,6 +1800,7 @@ mod tests {
         s.runs.push(WorkflowRun {
             run_id: 1,
             run_number: 1,
+            account: "github".into(),
             repo: "o/r".into(),
             workflow_name: "CI".into(),
             branch: "main".into(),
@@ -1614,7 +1854,7 @@ mod tests {
     fn jobs_cache_roundtrips_via_json() {
         let mut cache: HashMap<(String, u64), Vec<JobInfo>> = HashMap::new();
         cache.insert(
-            ("owner/repo".into(), 42),
+            ("github:owner/repo".into(), 42),
             vec![JobInfo {
                 id: 99,
                 name: "build".into(),
@@ -1635,10 +1875,17 @@ mod tests {
 
         let entries: Vec<JobsCacheEntry> = cache
             .iter()
-            .map(|((repo, run_id), jobs)| JobsCacheEntry {
-                repo: repo.clone(),
-                run_id: *run_id,
-                jobs: jobs.clone(),
+            .map(|((ns_repo, run_id), jobs)| {
+                let (account, repo) = ns_repo
+                    .split_once(':')
+                    .map(|(a, r)| (a.to_string(), r.to_string()))
+                    .unwrap_or_else(|| (String::new(), ns_repo.clone()));
+                JobsCacheEntry {
+                    account,
+                    repo,
+                    run_id: *run_id,
+                    jobs: jobs.clone(),
+                }
             })
             .collect();
         let bytes = serde_json::to_vec(&JobsCacheFile { entries }).unwrap();
@@ -1646,10 +1893,10 @@ mod tests {
         let restored: HashMap<(String, u64), Vec<JobInfo>> = file
             .entries
             .into_iter()
-            .map(|e| ((e.repo, e.run_id), e.jobs))
+            .map(|e| ((format!("{}:{}", e.account, e.repo), e.run_id), e.jobs))
             .collect();
 
-        let key = ("owner/repo".to_string(), 42u64);
+        let key = ("github:owner/repo".to_string(), 42u64);
         assert_eq!(restored.get(&key).unwrap().len(), 1);
         assert_eq!(restored.get(&key).unwrap()[0].name, "build");
         assert_eq!(
@@ -1668,7 +1915,7 @@ mod tests {
         // jobs were restored from the cache.
         let mut c = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
         c.jobs_cache.insert(
-            ("o/r".into(), 1),
+            ("github:o/r".into(), 1),
             vec![JobInfo {
                 name: "cached-job".into(),
                 ..Default::default()
@@ -1677,6 +1924,7 @@ mod tests {
         c.state.runs = vec![WorkflowRun {
             run_id: 1,
             run_number: 1,
+            account: "github".into(),
             repo: "o/r".into(),
             workflow_name: "CI".into(),
             branch: "main".into(),
@@ -1703,7 +1951,85 @@ mod tests {
         let mut c = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
         c.state.runs = runs;
         c.recompute_hot_repos();
-        assert!(c.hot_repos.contains("o/r"));
+        assert!(c.hot_repos.contains("github:o/r"));
+    }
+
+    #[test]
+    fn rebuild_runs_stamps_account_and_seeds_quota() {
+        let raw: Vec<RawRun> = serde_json::from_str(RUN_LIST_FIXTURE).unwrap();
+        let mut c = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
+        c.runs_by_repo
+            .insert("github:o/r".into(), parse_runs("o/r", raw));
+        c.rebuild_runs();
+        assert_eq!(c.state.runs.len(), 2);
+        assert!(c.state.runs.iter().all(|r| r.account == "github"));
+        // A lone collector's snapshot carries exactly its own quota entry.
+        assert_eq!(c.state.quotas.len(), 1);
+        assert_eq!(c.state.quotas[0].account, "github");
+        assert_eq!(c.state.quotas[0].kind, ProviderKind::GitHub);
+    }
+
+    #[test]
+    fn merge_state_combines_accounts() {
+        let forgejo = Profile {
+            name: "codeberg".into(),
+            kind: ProviderKind::Forgejo,
+            host_or_url: "https://codeberg.org".into(),
+            gh_user: None,
+            token: Some("pat".into()),
+        };
+        let mut gh = GhCollector::new(RepoScope::Single("o/r".into()), CollectorConfig::default());
+        let mut fj = GhCollector::with_profile(
+            RepoScope::Single("o/r".into()),
+            CollectorConfig::default(),
+            forgejo,
+        );
+
+        let mk_run = |account: &str, run_id: u64, created_at: u64| WorkflowRun {
+            run_id,
+            run_number: run_id,
+            account: account.into(),
+            repo: "o/r".into(),
+            workflow_name: "CI".into(),
+            branch: "main".into(),
+            event: "push".into(),
+            status: RunStatus::Completed,
+            conclusion: Some(Conclusion::Success),
+            actor: String::new(),
+            commit_sha: String::new(),
+            commit_message: String::new(),
+            created_at,
+            updated_at: created_at,
+            html_url: String::new(),
+            jobs: Vec::new(),
+        };
+
+        gh.state_mut().runs = vec![mk_run("github", 1, 100), mk_run("github", 3, 300)];
+        gh.state_mut().auth_failed.push("github".into());
+        gh.state_mut().last_refresh_at = 100;
+        fj.state_mut().runs = vec![mk_run("codeberg", 2, 200)];
+        fj.state_mut().last_refresh_at = 200;
+        fj.state_mut().paused_until = 500;
+
+        let mut merged = GhState::default();
+        merge_state(&mut merged, gh.state());
+        merge_state(&mut merged, fj.state());
+
+        // Runs interleave newest-first across accounts, not grouped by account.
+        assert_eq!(merged.runs.len(), 3);
+        assert_eq!(merged.runs[0].account, "github");
+        assert_eq!(merged.runs[0].run_id, 3);
+        assert_eq!(merged.runs[1].account, "codeberg");
+        assert_eq!(merged.runs[2].run_id, 1);
+        // One quota entry per account, kind preserved.
+        assert_eq!(merged.quotas.len(), 2);
+        assert_eq!(merged.quotas[0].account, "github");
+        assert_eq!(merged.quotas[1].account, "codeberg");
+        assert_eq!(merged.quotas[1].kind, ProviderKind::Forgejo);
+        // Auth failures name the account; timestamps take the max.
+        assert_eq!(merged.auth_failed, vec!["github".to_string()]);
+        assert_eq!(merged.last_refresh_at, 200);
+        assert_eq!(merged.paused_until, 500);
     }
 
     /// Live-fire smoke test against the real `gh` CLI. Skipped by default
@@ -1731,12 +2057,13 @@ mod tests {
                 .map(|r| r.repo.as_str())
                 .collect::<std::collections::HashSet<_>>()
                 .len();
+            let quota = &state.quotas[0].quota;
             (
                 repos,
                 state.runs.len(),
-                state.quota.core_used,
-                state.quota.core_limit,
-                state.quota.orgs.len(),
+                quota.core_used,
+                quota.core_limit,
+                quota.orgs.len(),
             )
         };
         let (paid_total, free_total) = c.request_counts();
@@ -1802,63 +2129,172 @@ mod tests {
         assert!(live.conclusion.is_none());
     }
 
+    /// Real Forgejo/Gitea `GET /api/v1/repos/{o}/{r}/actions/runs` payload,
+    /// captured live from a Forgejo instance. The envelope mirrors GitHub
+    /// (`workflow_runs` + `total_count`) but run objects are Gitea-shaped:
+    /// `workflow_id`/`prettyref`/`index_in_repo`/`commit_sha` and a combined
+    /// Gitea-vocabulary `status` instead of `status` + `conclusion`.
+    const RUNS_FORGEJO_FIXTURE: &str = r#"{
+        "total_count": 4,
+        "workflow_runs": [
+            {"id": 575, "title": "test: checkout v4 vs v6", "workflow_id": "ports.yml",
+             "index_in_repo": 2, "trigger_user": {"login": "lukasz"},
+             "prettyref": "main", "is_ref_deleted": false,
+             "commit_sha": "9e8ab2c14dc0a5a0827018e49774b7ae4d64879b",
+             "event": "push", "trigger_event": "push", "status": "success",
+             "started": "2026-07-30T22:38:24Z", "stopped": "2026-07-30T22:38:26Z",
+             "created": "2026-07-30T22:38:23Z", "updated": "2026-07-30T22:38:26Z",
+             "duration": 2000000000,
+             "html_url": "https://git.tylko.vip/sandbox/ci-bench/actions/runs/2",
+             "need_approval": false},
+            {"id": 576, "title": "fix: broken build", "workflow_id": "ci.yml",
+             "index_in_repo": 3, "prettyref": "feat/x",
+             "commit_sha": "abc123", "event": "pull_request", "status": "failure",
+             "created": "2026-07-30T23:00:00Z", "updated": "2026-07-30T23:05:00Z",
+             "html_url": "https://git.tylko.vip/sandbox/ci-bench/actions/runs/3"},
+            {"id": 577, "title": "wip", "workflow_id": "ci.yml",
+             "index_in_repo": 4, "prettyref": "feat/x",
+             "commit_sha": "def456", "event": "push", "status": "running",
+             "created": "2026-07-30T23:10:00Z", "updated": "2026-07-30T23:10:30Z",
+             "html_url": "https://git.tylko.vip/sandbox/ci-bench/actions/runs/4"},
+            {"id": 578, "title": "queued run", "workflow_id": "ci.yml",
+             "index_in_repo": 5, "prettyref": "main",
+             "commit_sha": "012345", "event": "push", "status": "waiting",
+             "created": "2026-07-30T23:12:00Z", "updated": "2026-07-30T23:12:00Z",
+             "html_url": "https://git.tylko.vip/sandbox/ci-bench/actions/runs/5"}
+        ]
+    }"#;
+
     #[test]
-    fn parse_http_response_200_extracts_etag_and_body() {
-        let raw = b"HTTP/2.0 200 OK\r\nETag: W/\"abc123\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
-        match parse_http_response(raw) {
-            CondResult::Modified { body, etag } => {
-                assert_eq!(etag.as_deref(), Some("W/\"abc123\""));
-                assert_eq!(body, b"{\"ok\":true}");
-            }
-            _ => panic!("expected Modified"),
+    fn parse_runs_forgejo_maps_gitea_shape() {
+        let resp: RawRunsResponseForgejo = serde_json::from_str(RUNS_FORGEJO_FIXTURE).unwrap();
+        let runs = parse_runs_forgejo("sandbox/ci-bench", resp.workflow_runs);
+        assert_eq!(runs.len(), 4);
+
+        let done = &runs[0];
+        assert_eq!(done.run_id, 575);
+        assert_eq!(done.run_number, 2); // index_in_repo
+        assert_eq!(done.repo, "sandbox/ci-bench");
+        assert_eq!(done.workflow_name, "ports.yml"); // workflow_id
+        assert_eq!(done.branch, "main"); // prettyref
+        assert_eq!(done.event, "push");
+        assert_eq!(done.commit_sha, "9e8ab2c14dc0a5a0827018e49774b7ae4d64879b");
+        assert_eq!(done.commit_message, "test: checkout v4 vs v6"); // title
+        assert_eq!(done.status, RunStatus::Completed);
+        assert_eq!(done.conclusion, Some(Conclusion::Success));
+        assert_eq!(
+            done.html_url,
+            "https://git.tylko.vip/sandbox/ci-bench/actions/runs/2"
+        );
+        // created/updated → created_at/updated_at.
+        assert_eq!(done.created_at, iso_to_epoch("2026-07-30T22:38:23Z"));
+        assert_eq!(done.updated_at, iso_to_epoch("2026-07-30T22:38:26Z"));
+        assert!(done.created_at > 0);
+
+        assert_eq!(runs[1].status, RunStatus::Completed);
+        assert_eq!(runs[1].conclusion, Some(Conclusion::Failure));
+
+        assert_eq!(runs[2].status, RunStatus::InProgress);
+        assert!(runs[2].conclusion.is_none());
+
+        assert_eq!(runs[3].status, RunStatus::Queued);
+        assert!(runs[3].conclusion.is_none());
+    }
+
+    #[test]
+    fn gitea_status_covers_the_vocabulary() {
+        for s in ["waiting", "blocked", "pending", "queued"] {
+            assert_eq!(gitea_status(s), (RunStatus::Queued, None));
         }
+        assert_eq!(gitea_status("running"), (RunStatus::InProgress, None));
+        assert_eq!(
+            gitea_status("success"),
+            (RunStatus::Completed, Some(Conclusion::Success))
+        );
+        assert_eq!(
+            gitea_status("failure"),
+            (RunStatus::Completed, Some(Conclusion::Failure))
+        );
+        assert_eq!(
+            gitea_status("cancelled"),
+            (RunStatus::Completed, Some(Conclusion::Cancelled))
+        );
+        assert_eq!(
+            gitea_status("skipped"),
+            (RunStatus::Completed, Some(Conclusion::Skipped))
+        );
+        // Unknown values degrade to Queued, never a false conclusion.
+        assert_eq!(gitea_status("unknown-thing"), (RunStatus::Queued, None));
+        assert_eq!(gitea_status(""), (RunStatus::Queued, None));
+    }
+
+    /// Real Forgejo/Gitea `GET /api/v1/repos/{o}/{r}/actions/runs/{id}/jobs`
+    /// payload: a bare JSON array with no envelope, no timestamps, no
+    /// conclusion, no steps.
+    const JOBS_FORGEJO_FIXTURE: &str = r#"[
+        {"id": 6211, "run_id": 575, "attempt": 1, "name": "v4", "needs": null,
+         "runs_on": ["docker"], "task_id": 1363, "status": "success"},
+        {"id": 6212, "run_id": 575, "attempt": 1, "name": "v6", "needs": null,
+         "runs_on": ["docker"], "task_id": 1364, "status": "running"}
+    ]"#;
+
+    #[test]
+    fn parse_jobs_forgejo_maps_bare_array() {
+        let raw: Vec<RawJobForgejo> = serde_json::from_str(JOBS_FORGEJO_FIXTURE).unwrap();
+        let jobs = parse_jobs_forgejo(raw);
+        assert_eq!(jobs.len(), 2);
+
+        assert_eq!(jobs[0].id, 6211);
+        assert_eq!(jobs[0].name, "v4");
+        assert_eq!(jobs[0].status, Some(RunStatus::Completed));
+        assert_eq!(jobs[0].conclusion, Some(Conclusion::Success));
+        assert!(jobs[0].steps.is_empty());
+        assert_eq!(jobs[0].started_at, 0);
+        assert!(jobs[0].completed_at.is_none());
+
+        assert_eq!(jobs[1].status, Some(RunStatus::InProgress));
+        assert!(jobs[1].conclusion.is_none());
     }
 
     #[test]
-    fn parse_http_response_304_is_not_modified() {
-        let raw = b"HTTP/2.0 304 Not Modified\r\nETag: W/\"abc123\"\r\n\r\n";
-        assert!(matches!(parse_http_response(raw), CondResult::NotModified));
-    }
-
-    #[test]
-    fn parse_http_response_403_is_rate_limited() {
-        let raw = b"HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n";
-        assert!(matches!(parse_http_response(raw), CondResult::RateLimited));
-    }
-
-    #[test]
-    fn parse_http_response_handles_lf_only_and_garbage() {
-        // Bare LF separators (some environments) still split header/body.
-        let raw = b"HTTP/1.1 200 OK\nETag: \"xyz\"\n\n[]";
-        match parse_http_response(raw) {
-            CondResult::Modified { body, etag } => {
-                assert_eq!(etag.as_deref(), Some("\"xyz\""));
-                assert_eq!(body, b"[]");
-            }
-            _ => panic!("expected Modified"),
-        }
-        // No status line at all → Err, never a false Modified.
-        assert!(matches!(parse_http_response(b"junk"), CondResult::Err));
+    fn parse_repos_falls_back_to_updated_at_without_pushed_at() {
+        // Forgejo `/user/repos` items have no `pushed_at` at all; without
+        // the `updated_at` fallback the stale-push filter would drop every
+        // Forgejo repo (pushed_at would be 0).
+        let raw: Vec<RawRepo> = serde_json::from_str(
+            r#"[{"full_name": "sandbox/ci-bench", "archived": false,
+                 "default_branch": "main",
+                 "created_at": "2026-07-01T10:00:00Z",
+                 "updated_at": "2026-07-30T22:38:26Z"}]"#,
+        )
+        .unwrap();
+        let repos = parse_repos(raw);
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "sandbox/ci-bench");
+        assert_eq!(
+            repos[0].pushed_at,
+            iso_to_epoch("2026-07-30T22:38:26Z"),
+            "updated_at must stand in for the missing pushed_at"
+        );
+        assert!(repos[0].pushed_at > 0, "repo must survive the stale filter");
     }
 
     #[test]
     fn pressure_thresholds() {
         let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
-        c.state.quota.core_limit = 5000;
+        c.quota_mut().core_limit = 5000;
         // Unknown (limit 0) never throttles.
-        let mut zero = c.state.quota.clone();
-        zero.core_limit = 0;
-        c.state.quota = zero;
+        c.quota_mut().core_limit = 0;
         assert_eq!(c.pressure(), Pressure::Normal);
 
-        c.state.quota.core_limit = 5000;
-        c.state.quota.core_used = 0; // 100% remaining
+        c.quota_mut().core_limit = 5000;
+        c.quota_mut().core_used = 0; // 100% remaining
         assert_eq!(c.pressure(), Pressure::Normal);
-        c.state.quota.core_used = 4_100; // 18% remaining → Conserve (<20%)
+        c.quota_mut().core_used = 4_100; // 18% remaining → Conserve (<20%)
         assert_eq!(c.pressure(), Pressure::Conserve);
-        c.state.quota.core_used = 4_800; // 4% remaining → Critical (<5%)
+        c.quota_mut().core_used = 4_800; // 4% remaining → Critical (<5%)
         assert_eq!(c.pressure(), Pressure::Critical);
-        c.state.quota.core_used = 5_000; // 0 remaining → Exhausted
+        c.quota_mut().core_used = 5_000; // 0 remaining → Exhausted
         assert_eq!(c.pressure(), Pressure::Exhausted);
     }
 
@@ -1867,14 +2303,14 @@ mod tests {
         let mut c = GhCollector::new(RepoScope::Auto, CollectorConfig::default());
         let now = 1_000_000u64;
         // Exhausted with a reset 100s out → paused until at least the reset.
-        c.state.quota.core_limit = 5000;
-        c.state.quota.core_used = 5000;
-        c.state.quota.core_resets_at = now + 100;
+        c.quota_mut().core_limit = 5000;
+        c.quota_mut().core_used = 5000;
+        c.quota_mut().core_resets_at = now + 100;
         c.update_backoff(now);
         assert!(c.state.paused_until >= now + 100, "should pause until reset");
 
         // Quota recovers and the pause window elapses → clear + re-arm.
-        c.state.quota.core_used = 10;
+        c.quota_mut().core_used = 10;
         c.next_runlist = 999;
         c.next_repos = 999;
         let later = c.state.paused_until + 1;
@@ -1892,32 +2328,38 @@ mod tests {
             default_branch: "main".into(),
             pushed_at: 1,
         }];
-        c.runs_by_repo.insert("a/keep".into(), Vec::new());
-        c.runs_by_repo.insert("a/gone".into(), Vec::new());
-        c.last_job_fetch.insert(("a/keep".into(), 1), 0);
-        c.last_job_fetch.insert(("a/gone".into(), 2), 0);
+        c.runs_by_repo.insert("github:a/keep".into(), Vec::new());
+        c.runs_by_repo.insert("github:a/gone".into(), Vec::new());
+        c.last_job_fetch.insert(("github:a/keep".into(), 1), 0);
+        c.last_job_fetch.insert(("github:a/gone".into(), 2), 0);
+        c.etags.insert(
+            format!("github {}", run_list_path("a/keep", 5)),
+            "etag-keep".into(),
+        );
+        c.etags.insert(
+            format!("github {}", run_list_path("a/gone", 5)),
+            "etag-gone".into(),
+        );
         c.etags
-            .insert(run_list_path("a/keep", 5), "etag-keep".into());
-        c.etags
-            .insert(run_list_path("a/gone", 5), "etag-gone".into());
-        c.etags.insert(REPO_LIST_PATH.into(), "etag-repos".into());
+            .insert(format!("github {}", REPO_LIST_PATH), "etag-repos".into());
 
         c.evict_stale_caches();
 
-        assert!(c.runs_by_repo.contains_key("a/keep"));
-        assert!(!c.runs_by_repo.contains_key("a/gone"));
-        assert!(c.last_job_fetch.contains_key(&("a/keep".to_string(), 1)));
-        assert!(!c.last_job_fetch.contains_key(&("a/gone".to_string(), 2)));
-        assert!(c.etags.contains_key(&run_list_path("a/keep", 5)));
-        assert!(!c.etags.contains_key(&run_list_path("a/gone", 5)));
+        assert!(c.runs_by_repo.contains_key("github:a/keep"));
+        assert!(!c.runs_by_repo.contains_key("github:a/gone"));
+        assert!(c
+            .last_job_fetch
+            .contains_key(&("github:a/keep".to_string(), 1)));
+        assert!(!c
+            .last_job_fetch
+            .contains_key(&("github:a/gone".to_string(), 2)));
+        assert!(c
+            .etags
+            .contains_key(&format!("github {}", run_list_path("a/keep", 5))));
+        assert!(!c
+            .etags
+            .contains_key(&format!("github {}", run_list_path("a/gone", 5))));
         // The non-repo discovery ETag must survive eviction.
-        assert!(c.etags.contains_key(REPO_LIST_PATH));
-    }
-
-    #[test]
-    fn split_body_handles_crlf_and_lf() {
-        assert_eq!(split_body(b"h\r\n\r\nbody"), b"body");
-        assert_eq!(split_body(b"h\n\nbody"), b"body");
-        assert_eq!(split_body(b"no separator"), b"");
+        assert!(c.etags.contains_key(&format!("github {}", REPO_LIST_PATH)));
     }
 }

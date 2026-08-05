@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app::App;
 use crate::model::workflow::{
-    Annotation, ApiQuota, Conclusion, JobInfo, OrgBilling, RunStatus, StepInfo, WorkflowRun,
+    AccountQuota, Annotation, ApiQuota, Conclusion, JobInfo, OrgBilling, ProviderKind, RunStatus,
+    StepInfo, WorkflowRun,
 };
 
 fn now_secs() -> u64 {
@@ -43,6 +44,7 @@ pub fn populate_demo(app: &mut App) {
         WorkflowRun {
             run_id: 1_000_000 + n,
             run_number: n,
+            account: "github".into(),
             repo: repo.to_string(),
             workflow_name: wf.to_string(),
             branch: branch.to_string(),
@@ -152,6 +154,41 @@ pub fn populate_demo(app: &mut App) {
         annotations_fetched: true,
     }];
 
+    // A second (Forgejo) account so the merged multi-account view is
+    // exercisable without real credentials.
+    let mut dataviz_run = mk(
+        "demo/data-viz",
+        "Lint",
+        "feat/heatmap",
+        18,
+        1200,
+        12,
+        RunStatus::Completed,
+        Some(Conclusion::Success),
+        "style: rustfmt sweep",
+    );
+    dataviz_run.account = "codeberg".into();
+    dataviz_run.html_url = format!(
+        "https://codeberg.org/{}/actions/runs/{}",
+        dataviz_run.repo, dataviz_run.run_id
+    );
+    let mut infra_run = mk(
+        "demo/infra",
+        "Deploy",
+        "main",
+        902,
+        7200,
+        421,
+        RunStatus::Completed,
+        Some(Conclusion::TimedOut),
+        "deploy: rotate prod secrets",
+    );
+    infra_run.account = "codeberg".into();
+    infra_run.html_url = format!(
+        "https://codeberg.org/{}/actions/runs/{}",
+        infra_run.repo, infra_run.run_id
+    );
+
     app.gh_state.runs = vec![
         webshop_run,
         mk(
@@ -166,57 +203,50 @@ pub fn populate_demo(app: &mut App) {
             "chore: bump version to 1.4.0",
         ),
         ml_run,
-        mk(
-            "demo/data-viz",
-            "Lint",
-            "feat/heatmap",
-            18,
-            1200,
-            12,
-            RunStatus::Completed,
-            Some(Conclusion::Success),
-            "style: rustfmt sweep",
-        ),
-        mk(
-            "demo/infra",
-            "Deploy",
-            "main",
-            902,
-            7200,
-            421,
-            RunStatus::Completed,
-            Some(Conclusion::TimedOut),
-            "deploy: rotate prod secrets",
-        ),
+        dataviz_run,
+        infra_run,
     ];
 
-    app.gh_state.quota = ApiQuota {
-        core_used: 1_640,
-        core_limit: 5_000,
-        core_resets_at: secs + 38 * 60,
-        orgs: vec![
-            OrgBilling {
-                org: "PhishSpot".into(),
-                minutes_used: 1_889,
-                included_minutes: Some(2_000),
-                extra_minutes: 0,
+    app.gh_state.quotas = vec![
+        AccountQuota {
+            account: "github".into(),
+            kind: ProviderKind::GitHub,
+            quota: ApiQuota {
+                core_used: 1_640,
+                core_limit: 5_000,
+                core_resets_at: secs + 38 * 60,
+                orgs: vec![
+                    OrgBilling {
+                        org: "PhishSpot".into(),
+                        minutes_used: 1_889,
+                        included_minutes: Some(2_000),
+                        extra_minutes: 0,
+                    },
+                    OrgBilling {
+                        org: "NovaBPM".into(),
+                        minutes_used: 421,
+                        included_minutes: Some(3_000),
+                        extra_minutes: 0,
+                    },
+                    OrgBilling {
+                        org: "anyrobotcom".into(),
+                        minutes_used: 0,
+                        included_minutes: None,
+                        extra_minutes: 0,
+                    },
+                ],
+                orgs_period: "May 2026".into(),
+                updated_at: secs,
             },
-            OrgBilling {
-                org: "NovaBPM".into(),
-                minutes_used: 421,
-                included_minutes: Some(3_000),
-                extra_minutes: 0,
-            },
-            OrgBilling {
-                org: "anyrobotcom".into(),
-                minutes_used: 0,
-                included_minutes: None,
-                extra_minutes: 0,
-            },
-        ],
-        orgs_period: "May 2026".into(),
-        updated_at: secs,
-    };
+        },
+        // Forgejo has no rate-limit endpoint or Actions billing — zeros
+        // let the UI render "—" for this account.
+        AccountQuota {
+            account: "codeberg".into(),
+            kind: ProviderKind::Forgejo,
+            quota: ApiQuota::default(),
+        },
+    ];
 
     app.gh_state.last_refresh_at = secs;
 }

@@ -3,7 +3,7 @@
 //! `draw(f, app)` is the single entry point. Layout is a fixed vertical
 //! stack:
 //!   ┌─ header (1) ──┐
-//!   │     quota     │  (small, fixed-height)
+//!   │     quota     │  (content-sized, capped)
 //!   │      runs     │  (rest of the screen)
 //!   └─ footer (1) ──┘
 //!
@@ -29,6 +29,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::model::workflow::ProviderKind;
 use crate::theme::Theme;
 
 // ── braille graph symbols — from btop_draw.cpp ──────────────────────────────
@@ -157,8 +158,29 @@ pub(crate) fn truncate_str(s: &str, max: usize) -> String {
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 14;
-/// Vertical space reserved for the quota panel when visible.
-const QUOTA_HEIGHT: u16 = 12;
+
+/// Vertical space reserved for the quota panel when visible. Grows with
+/// the number of accounts and their org rows; the caller caps it so the
+/// runs panel keeps a sane share of the terminal.
+fn quota_height(app: &App) -> u16 {
+    let quotas = &app.gh_state.quotas;
+    if quotas.is_empty() {
+        return 3; // borders + "loading…" placeholder
+    }
+    let mut lines: u16 = 2; // top/bottom border
+    for (i, aq) in quotas.iter().enumerate() {
+        if i > 0 {
+            lines += 1; // blank separator between accounts
+        }
+        lines += 1; // API rate-limit row
+        if aq.kind == ProviderKind::GitHub {
+            lines += 2; // blank + "ACTIONS minutes" header
+            // One row per org, or a single placeholder row when empty.
+            lines += aq.quota.orgs.len().max(1) as u16;
+        }
+    }
+    lines
+}
 
 pub fn draw(f: &mut Frame, app: &App) {
     let theme = &app.theme;
@@ -187,7 +209,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     let quota_h = if app.show_quota {
-        QUOTA_HEIGHT.min(h.saturating_sub(4))
+        // Content-sized, but never more than half the terminal so the
+        // runs panel stays usable.
+        quota_height(app).min(h / 2).min(h.saturating_sub(4))
     } else {
         0
     };
@@ -322,6 +346,22 @@ mod tests {
             }),
             "capless org row must not show a ' / N' ratio\n{text}"
         );
+    }
+
+    #[test]
+    fn quota_height_grows_with_accounts_and_orgs() {
+        let mut app = App::new_with_config(
+            Theme::default(),
+            PanelVisibility::default(),
+            None,
+            std::collections::HashMap::new(),
+        );
+        crate::demo::populate_demo(&mut app);
+        // Demo: github (API row + blank + header + 3 orgs) + separator +
+        // codeberg (API row only), plus 2 border rows.
+        assert_eq!(quota_height(&app), 10);
+        app.gh_state.quotas.truncate(1);
+        assert_eq!(quota_height(&app), 8);
     }
 
     #[test]

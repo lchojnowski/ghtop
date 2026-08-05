@@ -4,7 +4,8 @@
 
 See every workflow run across your repos at a glance — what's in progress,
 what just failed, API quota and Actions minutes used, per-repo success
-rate. All driven by the `gh` CLI, so auth is handled for you.
+rate. GitHub is driven by the `gh` CLI, so auth is handled for you;
+Forgejo instances (e.g. Codeberg) work too, via a token in the config.
 
 ## Why
 
@@ -12,12 +13,15 @@ rate. All driven by the `gh` CLI, so auth is handled for you.
 - Want to know which workflow just broke without leaving the terminal?
 - Burning through Actions minutes across multiple orgs? See per-org usage
   at a glance.
+- More than one GitHub account, or a Forgejo instance (e.g. Codeberg)?
+  Monitor them side by side.
 
 ## Requirements
 
 - The [`gh` CLI](https://cli.github.com/), installed and authenticated
   (`gh auth login`). ghtop checks this on startup and exits with a
-  pointer if it isn't.
+  pointer if it isn't. (Not needed when every configured account is
+  Forgejo.)
 - A terminal at least 80×24 (60×18 with degraded layout). 120×40 or
   larger is recommended.
 
@@ -43,6 +47,7 @@ cargo install --path .
 ghtop                          # Launch TUI
 ghtop --once                   # Print a one-shot run table and exit
 ghtop --repo owner/name        # Scope to a single repo, skip discovery
+ghtop --account work           # Scope to one configured account
 ghtop --theme dracula          # Launch with a specific theme
 ghtop --demo                   # Populate synthetic data (no gh required)
 ```
@@ -124,7 +129,24 @@ show_runs = true
 # runs_per_repo     = 5     # run rows fetched per repo
 # conserve_pct      = 0.20  # start shedding work below this much quota left
 # critical_pct      = 0.05  # drop to active-runs-only below this
+
+# Multiple accounts (GitHub + Forgejo). Omit `accounts` entirely and
+# ghtop uses gh's active account on github.com, exactly as before.
+# accounts = work, codeberg
+#
+# account.work.kind = github        # gh CLI account; host/user optional
+# account.work.host = ghe.example.com  # GitHub Enterprise hostname
+# account.work.user = octocat          # pin a specific `gh auth login`
+#
+# account.codeberg.kind = forgejo   # direct HTTPS; url + token required
+# account.codeberg.url = https://codeberg.org
+# account.codeberg.token = <personal-access-token>
 ```
+
+With several accounts configured, the runs table gains an ACCOUNT column
+and the quota panel shows one API row per account (Forgejo has no
+rate-limit endpoint, so it shows `—`). `ghtop --account work` scopes a
+run to a single account.
 
 The config is rewritten in place whenever you cycle a theme (`t`) or
 toggle a panel (`1` / `2`). Unknown keys and comments are preserved.
@@ -133,9 +155,9 @@ A few knobs also take env overrides (highest precedence):
 
 ## How it works
 
-ghtop polls GitHub through `gh` (no direct HTTP, no token reading), and is
-built to sip the REST quota rather than gulp it. Two ideas do most of the
-work:
+ghtop polls GitHub through `gh` (no token reading) and Forgejo over
+direct HTTPS, and is built to sip the REST quota rather than gulp it. Two
+ideas do most of the work:
 
 - **Conditional requests (ETags).** Run-lists, repo discovery and job trees
   are fetched with `gh api -i` carrying an `If-None-Match` header. When
@@ -170,8 +192,11 @@ The classes:
 
 ghtop reads workflow *metadata* only — repo names, workflow names,
 branches, commit subjects, conclusions, timestamps, URLs. It never reads
-job logs, never downloads artifacts, never opens sockets directly, and
-never persists data outside `~/.config/ghtop/config.toml`.
+job logs and never downloads artifacts. GitHub traffic goes through `gh`;
+the only direct sockets are HTTPS connections to configured Forgejo
+hosts, authenticated with the token stored in
+`~/.config/ghtop/config.toml` (keep it `chmod 600`). Nothing is persisted
+outside that file and the `~/.cache/ghtop/` jobs cache.
 
 ## Acknowledgements
 

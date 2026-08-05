@@ -2,10 +2,12 @@
 
 GitHub Actions monitor for your terminal. Like btop++, but for workflow runs.
 
-`ghtop` shells out to the `gh` CLI to pull recent runs across every repo the
-authenticated user has access to, then renders them in a ratatui-based TUI:
-in-progress runs at the top, recent failures called out separately, plus
-API-quota and per-repo health rollups.
+`ghtop` pulls recent runs across every repo the user can see — one or more
+GitHub accounts via the `gh` CLI, plus Forgejo instances (e.g. Codeberg)
+over direct HTTPS — then renders them in a ratatui-based TUI: in-progress
+runs at the top, recent failures called out separately, plus API-quota and
+per-repo health rollups. Multi-account is opt-in via config; a single
+`gh`-authenticated account works with zero configuration.
 
 ## Language policy
 
@@ -23,19 +25,24 @@ English is mandatory for all project-facing work and communication.
 
 ```
 src/
-├── main.rs                   # Entry, CLI parsing, event loop, gh auth gate
+├── main.rs                   # Entry, CLI parsing, event loop, per-account auth gate
 ├── app.rs                    # App state, tick, key handling, narrow-tab mgmt
 ├── config.rs                 # ~/.config/ghtop/config.toml load + save
 ├── locale.rs                 # i18n strings (currently unused; kept for future)
 ├── theme.rs                  # 12 built-in themes
 ├── demo.rs                   # Synthetic state for --demo + render tests
 ├── collector/
-│   ├── mod.rs                # Re-export of the single GhCollector
-│   └── gh.rs                 # gh CLI invocations + JSON parsing + tick logic
+│   ├── mod.rs                # Re-exports (GhCollector, Profile, Transport, …)
+│   ├── gh.rs                 # Per-account collector: provider invocations,
+│   │                         # JSON parsing, tick/cadence logic, cache merging
+│   ├── transport.rs          # Transport::Gh (gh CLI) / Transport::Forgejo
+│   │                         # (ureq HTTPS) — shared CondResult vocabulary
+│   └── profile.rs            # Profile (one monitored account) + ProviderKind
 ├── model/
 │   ├── mod.rs
 │   └── workflow.rs           # WorkflowRun, RunStatus, Conclusion, JobInfo,
-│                             # StepInfo, ApiQuota, OrgBilling
+│                             # StepInfo, ApiQuota, OrgBilling, AccountQuota,
+│                             # ProviderKind
 └── ui/
     ├── mod.rs                # Stacked layout, helpers, draw entry
     ├── header.rs             # Top status line (counts + clock)
@@ -52,43 +59,56 @@ src/
 ```
 ┌─ header: ghtop v0.5.0  runs N  in-progress M  failures/24h F           HH:MM ─┐
 ├─ ²quota ────────────────────────────────────────────────────────────────────┤
-│ API   ■■■■■■  67%  1640/5000  in 38m                                        │
+│ github   API   ■■■■■■  67%  1640/5000  in 38m                               │
 │                                                                             │
 │ ACTIONS minutes (per org)                                                   │
 │  PhishSpot                  1889 min                                        │
 │  NovaBPM                     421 min                                        │
-│  anyrobotcom                   0 min                                        │
+│                                                                             │
+│ codeberg API   —  (no rate-limit endpoint)                                  │
 ├─ ⁶runs ─────────────────────────────────────────────────────────────────────┤
-│  S REPO                 WORKFLOW          BRANCH    EVENT  AGE       DUR    │
-│► ● owner/repo           CI                main      push   30s ago   30s    │
-│  ●                      ├─ build                                            │
-│  ⏸                      └─ lint                                             │
-│  ✓ owner/api-server     Release           main      push   3m ago    2m25s  │
-│  ✗ owner/ml-pipeline    CI                feat/x    pr     10m ago   3m35s  │
+│  S ACCOUNT   REPO                 WORKFLOW          BRANCH    EVENT  AGE    │
+│► ● github    owner/repo           CI                main      push   30s ago│
+│  ●                              ├─ build                                    │
+│  ⏸                              └─ lint                                     │
+│  ✓ github    owner/api-server     Release           main      push   3m ago │
+│  ✗ codeberg  owner/ml-pipeline    CI                feat/x    pr     10m ago│
 └─ ↑↓ select  r refresh  v view  c config  ? help  q quit                    ─┘
 ```
 
 Layout is a simple vertical stack:
 1. **header** — 1 row, always present.
-2. **quota** — small fixed-height panel; toggle off with `1`.
+2. **quota** — computed-height panel (`quota_height(app)` in `ui/mod.rs`:
+   one API row per account plus org rows, capped at half the terminal);
+   toggle off with `1`.
 3. **runs** — fills the rest of the screen; toggle off with `2`.
 4. **footer** — 1 row, always present.
+
+The ACCOUNT column appears only when runs span more than one account
+(width = longest account name, capped at 12); single-account setups render
+exactly as before.
 
 No narrow-tab / split-mid-row complexity anymore — the panels stack the
 same way at every terminal width.
 
 ## Data sources
 
-Every byte of data comes from the `gh` CLI. No direct HTTP, no token
-handling — `gh` owns auth.
+GitHub traffic comes from the `gh` CLI — no direct HTTP, no token reading;
+`gh` owns auth. Forgejo traffic is direct HTTPS via `ureq` against
+`{base_url}/api/v1` with an `Authorization: token …` header (the token
+comes from config.toml), because no ETag-capable CLI exists for Forgejo.
+Both paths are unified behind `collector/transport.rs::Transport`, which
+returns the same `CondResult` vocabulary for either provider.
 
-Almost every fetch is a **conditional GET** via `gh api -i` carrying
-`If-None-Match: <last-etag>` (see `gh_api_conditional` in
-`collector/gh.rs`). A `304 Not Modified` reply costs **no** REST quota, so
-polling an unchanged resource is effectively free. ETags are kept per
-request path in `GhCollector.etags`; a `200` updates the stored ETag, a
-`304` reuses the cached parse. Cadence is per-class and clock-driven (see
-the Cadence section), tunable via `CollectorConfig`.
+Almost every fetch is a **conditional GET** carrying
+`If-None-Match: <last-etag>` — via `gh api -i` for GitHub, via a plain
+header for Forgejo (see `Transport::api_conditional` in
+`collector/transport.rs`). A `304 Not Modified` reply costs **no** REST
+quota, so polling an unchanged resource is effectively free. ETags are
+kept per request path in `GhCollector.etags` (namespaced per account); a
+`200` updates the stored ETag, a `304` reuses the cached parse. Cadence is
+per-class and clock-driven (see the Cadence section), tunable via
+`CollectorConfig`.
 
 ### 1. Repo discovery
 
@@ -146,18 +166,62 @@ descending so the biggest spenders surface first.
 ### 5. Auth check (startup)
 
 ```bash
-gh auth status
+gh auth status [--hostname <host>]   # per GitHub account
+curl {base_url}/api/v1/user          # per Forgejo account (via ureq)
 ```
 
-Run once before entering the TUI. On failure ghtop exits with an
-actionable message; the TUI never opens in a broken state.
+Run once per configured profile before entering the TUI. Every failure is
+printed with an actionable hint and ghtop exits 1 — the TUI never opens in
+a broken state. `--demo` skips the gate entirely.
+
+## Accounts and profiles
+
+Each monitored account is a `Profile` (`collector/profile.rs`): `{ name,
+kind, host_or_url, gh_user, token }` where `kind` is
+`ProviderKind::GitHub | Forgejo`. Profiles come from the flat config
+parser in `config.rs`:
+
+```toml
+accounts = work, codeberg            # absent → single implicit gh account (legacy)
+
+account.work.kind = github           # host (default github.com) + user optional
+account.work.host = ghe.example.com  # GHES: passed to gh as GH_HOST
+account.work.user = octocat          # pin a specific gh login
+
+account.codeberg.kind = forgejo      # url + token required
+account.codeberg.url = https://codeberg.org
+account.codeberg.token = <pat>
+```
+
+- **Legacy fallback.** With no `accounts` key — or when every listed
+  account is invalid — the profile list is the single implicit
+  `Profile::legacy_github()` (gh's active account on github.com), so
+  single-account users see zero change. Invalid entries are skipped with
+  a stderr warning, never fatal.
+- **`account.*` keys survive config rewrites** (theme/panel saves) — the
+  parser collects them verbatim and the writer round-trips unknown lines.
+- **GitHub token resolution.** When `account.<name>.user` is set, main.rs
+  resolves a token via `gh auth token --user <u> [--hostname <h>]` and the
+  transport injects it as `GH_TOKEN` on every `gh` invocation (a
+  non-github.com host also sets `GH_HOST`). Resolution failure is a
+  warning and the profile falls back to gh's active account.
+- **`--account <name>`** scopes the whole run (TUI or `--once`) to one
+  configured account; an unknown name prints the configured names and
+  exits 2.
+- **Merging.** `spawn_worker_multi` / `collect_once_multi`
+  (`collector/gh.rs`) run one `GhCollector` per profile and merge their
+  states into a single `GhState` — runs tagged with their account name,
+  one `AccountQuota` per profile, failing accounts listed in
+  `auth_failed`. All caches (etags, `runs_by_repo`, `hot_repos`,
+  `jobs_cache`) are namespaced by account name.
 
 ## Model types
 
 `src/model/workflow.rs` is the single source of truth:
 
-- **`WorkflowRun`** — denormalised row (repo, workflow, branch, status,
-  conclusion, commit, timestamps, url, jobs).
+- **`WorkflowRun`** — denormalised row (`account`, repo, workflow, branch,
+  status, conclusion, commit, timestamps, url, jobs). `account` is the
+  profile name the run was collected from ("" when unknown).
 - **`RunStatus`** — `Queued | InProgress | Completed`.
 - **`Conclusion`** — `Success | Failure | Cancelled | Skipped | TimedOut |
   ActionRequired | Neutral | StartupFailure`. `is_failure()` covers the
@@ -170,6 +234,15 @@ actionable message; the TUI never opens in a broken state.
   `orgs: Vec<OrgBilling>`.
 - **`OrgBilling`** — `{ org, minutes_used }`. One row per org with a
   successful billing API response.
+- **`AccountQuota`** — `{ account, kind, quota }`. One per profile in
+  `GhState.quotas`; Forgejo entries carry a zeroed quota and render `—`.
+- **`ProviderKind`** — `GitHub | Forgejo`. Lives in the model so
+  `AccountQuota` can carry it without a model → collector dependency.
+
+`GhState` is the merged multi-account snapshot: `runs` (all accounts,
+each tagged via `WorkflowRun.account`), `quotas: Vec<AccountQuota>`,
+`auth_failed: Vec<String>` (account names whose last auth check failed),
+plus the singleton fields (`paused_until`, request counters).
 
 ## Run status detection
 
@@ -198,8 +271,10 @@ burst of keystrokes collapses to one refresh.
 All cadence lives inside `GhCollector::collect()` and is clock-driven: each
 class has its own next-due timestamp (`next_repos`, `next_runlist`,
 `next_hot`, `next_billing`, `next_rate`) compared against `now_secs()`, so
-ticking more often than a class is due is a cheap no-op. Defaults
-(`CollectorConfig`, all overridable via config.toml / env):
+ticking more often than a class is due is a cheap no-op. Cadence state is
+**per account** — every profile gets its own `GhCollector` with its own
+next-due timestamps and ETag cache, and the worker ticks each collector in
+turn. Defaults (`CollectorConfig`, all overridable via config.toml / env):
 
 ```
 repo discovery   interval_repos     300 s
@@ -229,11 +304,12 @@ when exhausted (see "API rate limit" above).
 ## CLI flags
 
 ```bash
-ghtop                          # Launch TUI (requires `gh auth status` to succeed)
+ghtop                          # Launch TUI (requires every configured account to authenticate)
 ghtop --once                   # Print one-shot run table and exit
 ghtop --repo owner/name        # Scope to a single repo, skip discovery
+ghtop --account work           # Scope to one configured account (exit 2 if unknown)
 ghtop --theme dracula          # Override theme
-ghtop --demo                   # Populate fake data (skips gh auth gate)
+ghtop --demo                   # Populate fake data (skips the auth gate)
 ghtop --update                 # Run the latest release installer
 ghtop --version                # Print version and exit
 ```
@@ -246,6 +322,8 @@ ghtop --version                # Print version and exit
 - **chrono** for timestamp parsing
 - **dirs** for config path resolution
 - **tempfile** for the `--update` installer download
+- **ureq** (rustls, blocking) for direct Forgejo HTTPS — no ETag-capable
+  CLI exists for Forgejo, so `gh` can't carry that traffic
 - **`gh` CLI** at runtime (not a build dep; checked at startup)
 
 ## Commands
@@ -298,7 +376,9 @@ Types: `feat`, `fix`, `refactor`, `docs`, `chore`.
 
 - Webhook-driven push updates (would need a server / persistent process).
 - Cross-organisation analytics — scope is "what this user can see".
-- Direct GitHub REST/GraphQL calls — `gh` is the only egress.
+- Direct GitHub REST/GraphQL calls — for GitHub, `gh` is the only egress.
+  (Forgejo accounts intentionally use direct HTTPS via `ureq`; no
+  ETag-capable CLI exists for them.)
 - Mutating actions from the TUI (cancel / re-run / approve). Anything
   beyond read-only viewing belongs in a follow-up that adds explicit
   confirmation prompts.
@@ -307,9 +387,14 @@ Types: `feat`, `fix`, `refactor`, `docs`, `chore`.
 
 ghtop reads workflow metadata only — repo name, workflow name, branch,
 commit subject, conclusion, timestamps, URLs. No log contents, no
-artifacts. All network egress goes through `gh`, which uses the user's
-stored token; ghtop itself never reads the token, never opens sockets,
-never persists data outside `~/.config/ghtop/config.toml`.
+artifacts. GitHub egress goes through `gh`, which uses the user's stored
+token; ghtop never reads that token from disk (a resolved `GH_TOKEN` for
+a pinned `account.<name>.user` is fetched from `gh auth token` and held
+in memory only). Forgejo accounts open direct HTTPS connections to the
+configured `account.<name>.url` host, and their tokens live in
+`~/.config/ghtop/config.toml` — keep that file's permissions restrictive
+(`chmod 600`). Nothing is persisted outside config.toml and the
+`~/.cache/ghtop/` jobs cache.
 
 ## Gotchas
 
@@ -333,3 +418,14 @@ never persists data outside `~/.config/ghtop/config.toml`.
 - **Cached run list survives auth failure.** When `gh auth status` flips
   to failing mid-session, the panel shows the auth-failed banner but
   keeps the last known runs until a successful refresh.
+- **macOS config path.** `dirs` resolves the config to
+  `~/Library/Application Support/ghtop/config.toml` on macOS (it ignores
+  `XDG_CONFIG_HOME`); Linux/BSD use `~/.config/ghtop/config.toml`.
+- **Forgejo API quirks.** Forgejo ignores `per_page` (it paginates with
+  `page`/`limit`) and has no `/rate_limit` or Actions-billing endpoints,
+  so the quota panel shows `—` for Forgejo accounts and backoff is driven
+  by 403/429 responses instead.
+- **Jobs cache v3.** Completed-run job detail is cached in
+  `~/.cache/ghtop/jobs_v3.json` with entries namespaced by account. The
+  pre-multi-account `jobs_v2.json` is abandoned in place (no migration —
+  a one-time re-fetch on upgrade).

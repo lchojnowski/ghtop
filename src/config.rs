@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::collector::profile::{Profile, ProviderKind};
 use crate::collector::CollectorConfig;
 
 #[derive(Clone, Copy)]
@@ -33,6 +34,11 @@ pub struct AppConfig {
     /// `poll_*_secs`, `stale_push_days`, `max_repos`, `runs_per_repo`,
     /// `conserve_pct`, `critical_pct` keys (and a few env vars in `main`).
     pub collector: CollectorConfig,
+    /// Monitored accounts, built from the `accounts` / `account.<name>.*`
+    /// keys. Without an `accounts` key this is the single implicit legacy
+    /// profile (gh's active account on github.com) so single-account users
+    /// see zero change.
+    pub profiles: Vec<Profile>,
 }
 
 impl Default for AppConfig {
@@ -43,6 +49,7 @@ impl Default for AppConfig {
             language: String::new(),
             org_limits: HashMap::new(),
             collector: CollectorConfig::default(),
+            profiles: vec![Profile::legacy_github()],
         }
     }
 }
@@ -69,6 +76,9 @@ pub fn load_config() -> AppConfig {
 /// it can be unit-tested without touching the filesystem.
 fn parse_config(content: &str) -> AppConfig {
     let mut config = AppConfig::default();
+    let mut account_names: Option<Vec<String>> = None;
+    // (name, field, value) for every `account.<name>.<field>` line.
+    let mut account_keys: Vec<(String, String, String)> = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.is_empty() {
@@ -141,11 +151,108 @@ fn parse_config(content: &str) -> AppConfig {
                         config.collector.critical_pct = v;
                     }
                 }
-                _ => {}
+                "accounts" => account_names = Some(parse_account_names(val)),
+                _ => {
+                    // `account.<name>.<field>` keys are collected verbatim
+                    // and resolved into profiles after the loop.
+                    if let Some((name, field)) = key
+                        .strip_prefix("account.")
+                        .and_then(|rest| rest.split_once('.'))
+                    {
+                        account_keys.push((
+                            name.trim().to_string(),
+                            field.trim().to_string(),
+                            val.to_string(),
+                        ));
+                    }
+                }
             }
         }
     }
+    config.profiles = build_profiles(account_names.as_deref(), &account_keys);
     config
+}
+
+/// Parse `"work, codeberg"` into trimmed, non-empty account names (order
+/// preserved, case kept as written).
+fn parse_account_names(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Build the profile list from the `accounts` name list and the collected
+/// `account.<name>.*` keys. Invalid entries are skipped with a stderr
+/// warning (never fatal); with no `accounts` key — or when every entry is
+/// invalid — the result is the single implicit legacy profile.
+fn build_profiles(names: Option<&[String]>, keys: &[(String, String, String)]) -> Vec<Profile> {
+    let Some(names) = names else {
+        return vec![Profile::legacy_github()];
+    };
+    let lookup = |name: &str, field: &str| -> Option<&str> {
+        keys.iter()
+            .find(|(n, f, _)| n == name && f == field)
+            .map(|(_, _, v)| v.as_str())
+    };
+    let mut profiles = Vec::new();
+    for name in names {
+        let kind = match lookup(name, "kind") {
+            Some("github") => ProviderKind::GitHub,
+            Some("forgejo") => ProviderKind::Forgejo,
+            Some(other) => {
+                eprintln!(
+                    "ghtop: warning: account '{name}': unknown kind '{other}' \
+                     (expected github or forgejo); skipping"
+                );
+                continue;
+            }
+            None => {
+                eprintln!(
+                    "ghtop: warning: account '{name}' is listed in 'accounts' \
+                     but has no account.{name}.kind; skipping"
+                );
+                continue;
+            }
+        };
+        match kind {
+            ProviderKind::GitHub => profiles.push(Profile {
+                name: name.clone(),
+                kind,
+                host_or_url: lookup(name, "host").unwrap_or("github.com").to_string(),
+                gh_user: lookup(name, "user").map(|s| s.to_string()),
+                token: None,
+            }),
+            ProviderKind::Forgejo => {
+                let url = lookup(name, "url").filter(|s| !s.is_empty());
+                let token = lookup(name, "token").filter(|s| !s.is_empty());
+                match (url, token) {
+                    (Some(url), Some(token)) => profiles.push(Profile {
+                        name: name.clone(),
+                        kind,
+                        host_or_url: url.to_string(),
+                        gh_user: None,
+                        token: Some(token.to_string()),
+                    }),
+                    _ => {
+                        eprintln!(
+                            "ghtop: warning: account '{name}': forgejo accounts require \
+                             account.{name}.url and account.{name}.token; skipping"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+    if profiles.is_empty() {
+        eprintln!(
+            "ghtop: warning: no usable accounts in config; falling back to gh's active account"
+        );
+        profiles.push(Profile::legacy_github());
+    }
+    profiles
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -306,6 +413,108 @@ critical_pct = not_a_number
         let default = crate::collector::CollectorConfig::default();
         assert_eq!(cfg.collector.interval_runlist, default.interval_runlist);
         assert_eq!(cfg.collector.max_repos, default.max_repos);
+    }
+
+    #[test]
+    fn parse_config_multi_account_profiles() {
+        let body = "\
+accounts = work, codeberg
+account.work.kind = github
+account.work.host = ghe.example.com
+account.work.user = octocat
+account.codeberg.kind = forgejo
+account.codeberg.url = https://codeberg.org
+account.codeberg.token = sekrit
+";
+        let cfg = parse_config(body);
+        assert_eq!(cfg.profiles.len(), 2);
+        let work = &cfg.profiles[0];
+        assert_eq!(work.name, "work");
+        assert_eq!(work.kind, ProviderKind::GitHub);
+        assert_eq!(work.host_or_url, "ghe.example.com");
+        assert_eq!(work.gh_user.as_deref(), Some("octocat"));
+        assert!(work.token.is_none());
+        let codeberg = &cfg.profiles[1];
+        assert_eq!(codeberg.name, "codeberg");
+        assert_eq!(codeberg.kind, ProviderKind::Forgejo);
+        assert_eq!(codeberg.host_or_url, "https://codeberg.org");
+        assert_eq!(codeberg.token.as_deref(), Some("sekrit"));
+    }
+
+    #[test]
+    fn parse_config_without_accounts_is_legacy_single_profile() {
+        let cfg = parse_config("theme = \"nord\"\n");
+        assert_eq!(cfg.profiles.len(), 1);
+        let legacy = &cfg.profiles[0];
+        assert_eq!(legacy.name, "github");
+        assert_eq!(legacy.kind, ProviderKind::GitHub);
+        assert_eq!(legacy.host_or_url, "github.com");
+        assert!(legacy.gh_user.is_none());
+        assert!(legacy.token.is_none());
+    }
+
+    #[test]
+    fn parse_config_skips_invalid_profiles_and_falls_back_when_all_bad() {
+        // Unknown kind, forgejo missing token, and a name with no kind at
+        // all — everything is skipped, so the legacy profile takes over.
+        let body = "\
+accounts = weird, broken, ghost
+account.weird.kind = gitlab
+account.broken.kind = forgejo
+account.broken.url = https://forgejo.example.com
+";
+        let cfg = parse_config(body);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].name, "github");
+    }
+
+    #[test]
+    fn parse_config_keeps_valid_profiles_when_some_are_invalid() {
+        let body = "\
+accounts = work, broken
+account.work.kind = github
+account.broken.kind = forgejo
+";
+        let cfg = parse_config(body);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].name, "work");
+        // GitHub profiles default the host and leave the login unset
+        // (gh's active account).
+        assert_eq!(cfg.profiles[0].host_or_url, "github.com");
+        assert!(cfg.profiles[0].gh_user.is_none());
+    }
+
+    #[test]
+    fn parse_config_ignores_account_keys_not_in_accounts() {
+        let body = "\
+accounts = work
+account.work.kind = github
+account.other.kind = forgejo
+account.other.url = https://codeberg.org
+account.other.token = sekrit
+";
+        let cfg = parse_config(body);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].name, "work");
+    }
+
+    #[test]
+    fn rewrite_theme_preserves_account_lines() {
+        let before = "\
+accounts = work, codeberg
+account.work.kind = github
+account.work.user = octocat
+account.codeberg.kind = forgejo
+account.codeberg.token = sekrit
+theme = \"btop\"
+";
+        let after = rewrite_kv_lines(before, &theme_update("nord"));
+        for line in before.lines() {
+            if line.starts_with("account") {
+                assert!(after.contains(line), "lost line: {line}");
+            }
+        }
+        assert!(after.contains("theme = \"nord\""));
     }
 
     #[test]

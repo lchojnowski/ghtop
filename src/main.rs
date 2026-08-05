@@ -60,6 +60,32 @@ fn main() -> io::Result<()> {
 
     let demo_mode = std::env::args().any(|a| a == "--demo");
 
+    // --account <name> scopes the whole run to one configured account.
+    let mut profiles = cfg.profiles.clone();
+    if let Some(pos) = std::env::args().position(|a| a == "--account") {
+        let name = match std::env::args().nth(pos + 1) {
+            Some(name) if !name.starts_with('-') => name,
+            _ => {
+                eprintln!("--account requires an account name");
+                eprintln!(
+                    "configured: {}",
+                    profiles
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                std::process::exit(2);
+            }
+        };
+        let known: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+        profiles.retain(|p| p.name == name);
+        if profiles.is_empty() {
+            eprintln!("unknown account '{}'. configured: {}", name, known.join(", "));
+            std::process::exit(2);
+        }
+    }
+
     // --repo owner/name pins the collector to a single repo (skip discovery).
     let scope = std::env::args()
         .position(|a| a == "--repo")
@@ -70,19 +96,24 @@ fn main() -> io::Result<()> {
     // Polling cadence/scope: config.toml defaults, then env overrides.
     let collector_cfg = with_env_overrides(cfg.collector.clone());
 
-    // Auth gate: every non-demo path needs an authenticated `gh`. Fail
-    // early with an actionable message instead of rendering an empty TUI.
-    if !demo_mode && !collector::gh::gh_auth_status() {
-        eprintln!("ghtop requires the `gh` CLI installed and authenticated.");
-        eprintln!("Install:   https://cli.github.com/");
-        eprintln!("Sign in:   gh auth login");
-        std::process::exit(1);
+    // Auth gate: every profile must authenticate before the TUI opens.
+    // Token resolution runs first so a pinned gh login (GH_TOKEN) is what
+    // the gate actually checks. Fail early with one actionable message per
+    // account instead of rendering an empty TUI.
+    if !demo_mode {
+        resolve_gh_tokens(&mut profiles);
+        let failures = check_profiles_auth(&profiles);
+        if !failures.is_empty() {
+            eprintln!("ghtop: authentication failed:");
+            for line in &failures {
+                eprintln!("  {line}");
+            }
+            std::process::exit(1);
+        }
     }
 
     if std::env::args().any(|a| a == "--once") {
-        // `--once` stays fully synchronous: build a collector locally,
-        // run two ticks (the second one picks up the selected run's jobs
-        // and populates the cache), then print and exit.
+        // `--once` stays fully synchronous: collect locally, print, exit.
         if demo_mode {
             let mut app = App::new_with_config(
                 initial_theme.unwrap_or_default(),
@@ -93,15 +124,11 @@ fn main() -> io::Result<()> {
             demo::populate_demo(&mut app);
             print_snapshot(&app.gh_state, &app.org_limits);
         } else {
-            let mut collector = collector::GhCollector::new(scope, collector_cfg);
-            collector.collect(collector::TickScope::Fast, None);
-            let selected = collector
-                .state()
-                .runs
-                .first()
-                .map(|r| (r.repo.clone(), r.run_id));
-            collector.collect(collector::TickScope::Fast, selected);
-            print_snapshot(collector.state(), &cfg.org_limits);
+            // One collector per profile, two ticks each (the second one
+            // picks up the first run's jobs and populates the cache),
+            // merged into a single snapshot.
+            let state = collector::collect_once_multi(profiles, scope, collector_cfg);
+            print_snapshot(&state, &cfg.org_limits);
         }
         return Ok(());
     }
@@ -114,7 +141,7 @@ fn main() -> io::Result<()> {
     let gh_handle = if demo_mode {
         None
     } else {
-        Some(collector::spawn_worker(scope, collector_cfg))
+        Some(collector::spawn_worker_multi(profiles, scope, collector_cfg))
     };
 
     let app_result = run_app(
@@ -155,6 +182,78 @@ fn with_env_overrides(mut cfg: collector::CollectorConfig) -> collector::Collect
         cfg.stale_push_secs = v * 24 * 3600;
     }
     cfg
+}
+
+/// Fetch a per-login token for each GitHub profile pinned to a `user` in
+/// the config (`gh auth token --user <u> [--hostname <h>]`). The transport
+/// injects it as `GH_TOKEN` on every `gh` call — this is how one `gh`
+/// installation carries several accounts. On failure the profile keeps
+/// `token: None` and falls back to gh's active account, so single-account
+/// users see zero change.
+fn resolve_gh_tokens(profiles: &mut [collector::profile::Profile]) {
+    use collector::profile::ProviderKind;
+    for profile in profiles.iter_mut() {
+        if profile.kind != ProviderKind::GitHub {
+            continue;
+        }
+        let Some(user) = profile.gh_user.clone() else {
+            continue;
+        };
+        let mut args = vec!["auth".to_string(), "token".to_string(), "--user".to_string(), user];
+        if profile.host_or_url != "github.com" {
+            args.push("--hostname".to_string());
+            args.push(profile.host_or_url.clone());
+        }
+        let resolved = std::process::Command::new("gh")
+            .args(&args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|t| !t.is_empty());
+        match resolved {
+            Some(token) => profile.token = Some(token),
+            None => eprintln!(
+                "ghtop: warning: could not resolve a token for gh login '{}'; \
+                 account '{}' falls back to gh's active account",
+                profile.gh_user.as_deref().unwrap_or_default(),
+                profile.name
+            ),
+        }
+    }
+}
+
+/// Run `auth_status()` for every profile and return one actionable line
+/// per failing account. An empty result means every account authenticated.
+fn check_profiles_auth(profiles: &[collector::profile::Profile]) -> Vec<String> {
+    use collector::profile::ProviderKind;
+    let mut failures = Vec::new();
+    for profile in profiles {
+        if profile.transport().auth_status() {
+            continue;
+        }
+        match profile.kind {
+            ProviderKind::GitHub => {
+                let mut hint = "sign in: gh auth login".to_string();
+                if let Some(user) = &profile.gh_user {
+                    hint.push_str(&format!(" --user {user}"));
+                }
+                if profile.host_or_url != "github.com" {
+                    hint.push_str(&format!(" --hostname {}", profile.host_or_url));
+                }
+                failures.push(format!(
+                    "account '{}' ({}): gh auth status failed — {}",
+                    profile.name, profile.host_or_url, hint
+                ));
+            }
+            ProviderKind::Forgejo => failures.push(format!(
+                "account '{}' ({}): check token/url for account '{}' in \
+                 ~/.config/ghtop/config.toml",
+                profile.name, profile.host_or_url, profile.name
+            )),
+        }
+    }
+    failures
 }
 
 fn run_app(
@@ -286,21 +385,29 @@ fn print_snapshot(
         .map(|r| r.repo.as_str())
         .collect::<std::collections::HashSet<_>>()
         .len();
+    // `--once` prints the first account's quota in the header; fall back
+    // to zeros when the snapshot carries none.
+    let empty_quota = model::workflow::ApiQuota::default();
+    let quota = state
+        .quotas
+        .first()
+        .map(|q| &q.quota)
+        .unwrap_or(&empty_quota);
     println!(
         "ghtop — {} runs across {} repos (api {}/{})",
         runs.len(),
         repo_count,
-        state.quota.core_used,
-        state.quota.core_limit,
+        quota.core_used,
+        quota.core_limit,
     );
-    if !state.quota.orgs.is_empty() {
-        let period = if state.quota.orgs_period.is_empty() {
+    if !quota.orgs.is_empty() {
+        let period = if quota.orgs_period.is_empty() {
             "current month"
         } else {
-            state.quota.orgs_period.as_str()
+            quota.orgs_period.as_str()
         };
         println!("  Actions minutes ({}):", period);
-        for o in &state.quota.orgs {
+        for o in &quota.orgs {
             // User config overrides the auto-detected plan + budget cap.
             let cap = org_limits.get(&o.org).copied().or_else(|| o.available_minutes());
             match cap {
@@ -319,8 +426,11 @@ fn print_snapshot(
             }
         }
     }
-    if state.auth_failed {
-        println!("  ! gh auth failed — run `gh auth login`");
+    if !state.auth_failed.is_empty() {
+        println!(
+            "  ! auth failed: {} — check credentials",
+            state.auth_failed.join(", ")
+        );
     }
     if runs.is_empty() {
         if state.last_refresh_at == 0 {

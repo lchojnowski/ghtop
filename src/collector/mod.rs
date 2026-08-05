@@ -1,5 +1,7 @@
 pub mod gh;
+pub mod profile;
+pub mod transport;
 
 pub use gh::{
-    spawn_worker, CollectorConfig, GhCollector, GhHandle, GhState, RepoScope, TickScope,
+    collect_once_multi, spawn_worker_multi, CollectorConfig, GhHandle, GhState, RepoScope,
 };
