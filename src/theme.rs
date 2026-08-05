@@ -53,6 +53,7 @@ impl Default for Theme {
 
 pub const THEME_NAMES: &[&str] = &[
     "btop",
+    "crimson",
     "dracula",
     "catppuccin",
     "tokyo-night",
@@ -70,6 +71,7 @@ impl Theme {
     pub fn by_name(name: &str) -> Option<Self> {
         match name {
             "btop" => Some(Self::btop()),
+            "crimson" => Some(Self::crimson()),
             "dracula" => Some(Self::dracula()),
             "catppuccin" => Some(Self::catppuccin()),
             "tokyo-night" => Some(Self::tokyo_night()),
@@ -131,6 +133,57 @@ impl Theme {
                 start: (22, 51, 80),
                 mid: (116, 230, 252),
                 end: (38, 197, 255),
+            },
+        }
+    }
+
+    /// Dark crimson — deep maroon background with warm gold/amber accents,
+    /// lime success and coral error so status colors stay legible on red.
+    pub fn crimson() -> Self {
+        Self {
+            name: "crimson",
+            main_bg: Color::Rgb(40, 12, 14),
+            main_fg: Color::Rgb(245, 230, 220),
+            title: Color::Rgb(255, 215, 120),
+            hi_fg: Color::Rgb(255, 190, 90),
+            selected_bg: Color::Rgb(120, 30, 34),
+            selected_fg: Color::Rgb(255, 245, 238),
+            inactive_fg: Color::Rgb(150, 95, 95),
+            graph_text: Color::Rgb(180, 120, 120),
+            meter_bg: Color::Rgb(90, 30, 32),
+            proc_misc: Color::Rgb(120, 230, 120),
+            div_line: Color::Rgb(90, 30, 32),
+            session_id: Color::Rgb(240, 200, 120),
+            status_fg: Color::Rgb(255, 140, 140),
+            warning_fg: Color::Rgb(255, 200, 80),
+            cpu_box: Color::Rgb(220, 160, 90),
+            mem_box: Color::Rgb(120, 200, 200),
+            net_box: Color::Rgb(120, 200, 200),
+            proc_box: Color::Rgb(230, 150, 80),
+            cpu_grad: Gradient {
+                start: (120, 230, 120),
+                mid: (255, 200, 80),
+                end: (255, 140, 140),
+            },
+            proc_grad: Gradient {
+                start: (120, 230, 120),
+                mid: (255, 200, 80),
+                end: (255, 140, 140),
+            },
+            used_grad: Gradient {
+                start: (90, 30, 32),
+                mid: (255, 190, 90),
+                end: (255, 140, 140),
+            },
+            free_grad: Gradient {
+                start: (40, 12, 14),
+                mid: (120, 230, 120),
+                end: (120, 200, 200),
+            },
+            cached_grad: Gradient {
+                start: (40, 12, 14),
+                mid: (120, 200, 200),
+                end: (240, 200, 120),
             },
         }
     }
