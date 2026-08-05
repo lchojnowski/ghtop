@@ -530,7 +530,7 @@ fn run_update() -> io::Result<()> {
             "=https",
             "--tlsv1.2",
             "-LsSf",
-            "https://github.com/graykode/ghtop/releases/latest/download/ghtop-installer.sh",
+            "https://github.com/lchojnowski/ghtop/releases/latest/download/ghtop-installer.sh",
             "-o",
         ])
         .arg(&installer_path)

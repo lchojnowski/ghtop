@@ -36,7 +36,7 @@ cargo install ghtop
 ### From source
 
 ```bash
-git clone https://github.com/graykode/ghtop
+git clone https://github.com/lchojnowski/ghtop
 cd ghtop
 cargo install --path .
 ```

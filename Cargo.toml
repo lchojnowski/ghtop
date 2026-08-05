@@ -5,12 +5,12 @@ edition = "2021"
 rust-version = "1.88"
 description = "GitHub Actions monitor for your terminal"
 license = "MIT"
-repository = "https://github.com/graykode/ghtop"
-homepage = "https://github.com/graykode/ghtop"
+repository = "https://github.com/lchojnowski/ghtop"
+homepage = "https://github.com/lchojnowski/ghtop"
 keywords = ["tui", "monitor", "github", "actions", "ci"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-authors = ["Tae Hwan Jung <nlkey2022@gmail.com>"]
+authors = ["Tae Hwan Jung <nlkey2022@gmail.com>", "Lukasz Chojnowski"]
 exclude = ["assets/*", "assets/**/*"]
 
 [dependencies]
